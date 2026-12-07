@@ -12,7 +12,7 @@
 # much more reliable than installing them on python:slim by hand. It is
 # large (~1.5-2 GB unpacked) — fine on the free disk, but keep the app layer
 # thin.
-FROM mcr.microsoft.com/playwright/python:v1.49.0-jammy
+FROM mcr.microsoft.com/playwright/python:v1.65.3-jammy
 
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
