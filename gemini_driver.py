@@ -29,6 +29,7 @@ from playwright.async_api import (
     BrowserContext,
     Page,
     Playwright,
+    TimeoutError as PlaywrightTimeoutError,
     async_playwright,
 )
 
@@ -56,8 +57,23 @@ SEL_NEW_CHAT = 'a[aria-label*="New chat"], button[aria-label*="New chat"]'
 SEL_CHAT_LIST_LINKS = 'nav a[href*="/app/"]'
 # Response containers; the last one is the latest reply. UNVERIFIED
 SEL_RESPONSE = 'model-response, .model-response-text, message-content'
-# Sign-in affordance shown when logged out. UNVERIFIED
-SEL_SIGN_IN = 'a[href*="accounts.google.com"], a[aria-label*="Sign in"]'
+# Sign-in affordance shown when logged out: a visible "Sign in" button /
+# link, or a ServiceLogin link. Only VISIBLE matches count — signed-in
+# pages also contain hidden accounts.google.com links (account menu), so
+# raw presence in the DOM proves nothing. UNVERIFIED
+SEL_SIGN_IN = (
+    'a[aria-label*="Sign in"], button[aria-label*="Sign in"], '
+    'a[href*="ServiceLogin"], '
+    'a[aria-label*="ログイン"], button[aria-label*="ログイン"]'
+)
+# Google account avatar / account button in the top bar — only rendered
+# for a signed-in session. This is the positive evidence that login
+# detection requires before it may report logged_in=True. UNVERIFIED
+SEL_ACCOUNT_AVATAR = (
+    'button[aria-label*="Google Account"], a[aria-label*="Google Account"], '
+    'button[aria-label*="Google アカウント"], '
+    'a[aria-label*="Google アカウント"]'
+)
 # File upload: the "+" / attach button and the hidden file input. UNVERIFIED
 SEL_ATTACH_BUTTON = 'button[aria-label*="Upload"], button[aria-label*="Attach"]'
 SEL_FILE_INPUT = 'input[type="file"]'
@@ -67,6 +83,38 @@ SEL_FILE_INPUT = 'input[type="file"]'
 SEL_TASK_TOGGLE = 'button[aria-label*="Task"], [data-test-id*="task"]'  # UNVERIFIED
 
 CHAT_URL_RE = re.compile(r"/app/([0-9a-f]{8,})")
+
+# JS used by page_info(): collect a visible-text sample and the visible
+# interactive elements (for calibrating the UNVERIFIED selectors above
+# against the live DOM). Runs in the page; returns plain JSON data.
+_PAGE_INFO_JS = """() => {
+  const isVisible = (el) => {
+    const r = el.getBoundingClientRect();
+    if (!r || r.width === 0 || r.height === 0) return false;
+    const s = window.getComputedStyle(el);
+    return s.display !== 'none' && s.visibility !== 'hidden';
+  };
+  const text = (document.body && document.body.innerText) || '';
+  const elements = [];
+  const nodes = document.querySelectorAll(
+    'button, a, input, textarea, select, ' +
+    '[role="button"], [role="link"], [contenteditable="true"]');
+  for (const el of nodes) {
+    if (elements.length >= 60) break;
+    if (!isVisible(el)) continue;
+    elements.push({
+      tag: el.tagName.toLowerCase(),
+      text: ((el.innerText || el.value || '') + '').trim().slice(0, 120),
+      aria_label: el.getAttribute('aria-label'),
+      placeholder: el.getAttribute('placeholder'),
+      type: el.getAttribute('type'),
+      href: el.tagName === 'A' ? el.getAttribute('href') : null,
+      disabled: !!el.disabled ||
+                el.getAttribute('aria-disabled') === 'true',
+    });
+  }
+  return { text_sample: text.slice(0, 2000), elements };
+}"""
 
 
 class LoginRequired(RuntimeError):
@@ -136,7 +184,7 @@ class GeminiDriver:
         try:
             await page.goto(GEMINI_APP, wait_until="domcontentloaded",
                             timeout=30_000)
-            logged_in = await self._is_logged_in(page)
+            logged_in = await self._detect_login(page)
         except Exception:
             logged_in = None
         return {
@@ -154,21 +202,65 @@ class GeminiDriver:
             return self._ctx.pages[0]
         return await self._ctx.new_page()
 
-    async def _is_logged_in(self, page: Page) -> bool:
-        # UNVERIFIED heuristic: logged-out app pages show a Sign in link and
-        # no prompt input. Confirm on the live page.
-        if await page.locator(SEL_PROMPT_INPUT).count() > 0:
-            return True
-        if await page.locator(SEL_SIGN_IN).count() > 0:
+    async def _any_visible(self, page: Page, selector: str) -> bool:
+        """True only if at least one match of `selector` is visible.
+
+        Raw DOM presence is not evidence: signed-in pages carry hidden
+        sign-in/account links, and logged-out pages carry hidden app
+        chrome. Visibility is the minimum bar for using an element as
+        login evidence.
+        """
+        loc = page.locator(selector)
+        try:
+            n = await loc.count()
+        except Exception:  # noqa: BLE001 - a broken selector is no evidence
             return False
-        return "gemini.google.com/app" in page.url
+        for i in range(min(n, 5)):
+            try:
+                if await loc.nth(i).is_visible():
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+        return False
+
+    async def _detect_login(self, page: Page) -> bool | None:
+        """Tri-state login detection — conservative and evidence-based.
+
+        True  : positive evidence of a signed-in UI — a visible Google
+                account avatar/button AND no sign-in affordance.
+        False : the page is a Google sign-in page (accounts.google.com),
+                or a visible "Sign in" affordance is shown.
+        None  : neither kind of evidence — unknown. Absence of evidence
+                is never treated as proof either way. (The previous
+                heuristic inferred state from a missing prompt input /
+                the URL and reported logged_in=True for a fresh empty
+                profile; that failure mode is why this is tri-state.)
+        """
+        if "accounts.google.com" in (page.url or ""):
+            return False
+        if await self._any_visible(page, SEL_SIGN_IN):
+            return False
+        if await self._any_visible(page, SEL_ACCOUNT_AVATAR):
+            return True
+        return None
 
     async def _require_login(self, page: Page) -> None:
-        if not await self._is_logged_in(page):
+        state = await self._detect_login(page)
+        if state is True:
+            return
+        if state is False:
             raise LoginRequired(
-                "Gemini profile is not logged in. Ask the user to complete "
-                "Google login via the headed/noVNC handover, then retry."
+                "Gemini profile is not logged in (Google sign-in page or "
+                "a visible Sign in button was detected). Ask the user to "
+                "complete Google login via the headed/noVNC handover, "
+                "then retry."
             )
+        raise LoginRequired(
+            "Gemini login state is unknown: no positive evidence of a "
+            "signed-in UI (no visible account avatar). Refusing to "
+            "proceed on a guess — complete login via the headed/noVNC "
+            "handover, or inspect the page with browser_page_info first."
+        )
 
     async def _page_for(self, chat_id: str) -> Page:
         """Return the page for chat_id, navigating it into existence."""
@@ -190,6 +282,31 @@ class GeminiDriver:
         m = CHAT_URL_RE.search(page.url)
         return m.group(1) if m else None
 
+    # -- whole-browser inspection (no chat required) -----------------------
+
+    async def main_screenshot(self) -> bytes:
+        """PNG screenshot of the driver's current/main page — whatever is
+        open right now. Launches the browser first if it is down. Does
+        not navigate anywhere and does not require a chat to exist, so it
+        works on the logged-out landing page too."""
+        await self.start()
+        page = await self._any_page()
+        return await page.screenshot(full_page=False)
+
+    async def page_info(self) -> dict:
+        """Describe the current/main page for selector calibration:
+        {url, title, visible_text_sample, elements[]}. Launches the
+        browser first if it is down. No chat required."""
+        await self.start()
+        page = await self._any_page()
+        data = await page.evaluate(_PAGE_INFO_JS)
+        return {
+            "url": page.url,
+            "title": await page.title(),
+            "visible_text_sample": data.get("text_sample", ""),
+            "elements": data.get("elements", []),
+        }
+
     # -- chat operations ---------------------------------------------------
 
     async def new_chat(self) -> dict:
@@ -199,9 +316,47 @@ class GeminiDriver:
             # Clicking "New chat" resets to a fresh conversation; the URL
             # gains a chat id only after the first prompt is sent.
             new_btn = page.locator(SEL_NEW_CHAT)  # UNVERIFIED
-            if await new_btn.count() > 0:
-                await new_btn.first.click()
-                await page.wait_for_load_state("domcontentloaded")
+            if await new_btn.count() == 0:
+                return {"chat_id": None, "url": page.url,
+                        "note": "chat_id is assigned by Gemini after first send"}
+            btn = new_btn.first
+            # The logged-out landing page renders nav entries disabled;
+            # clicking one only burns a long Playwright timeout and
+            # surfaces a raw error dump. Detect that up front and fail
+            # with a structured LoginRequired instead.
+            try:
+                disabled = await btn.evaluate(
+                    "el => !!el.disabled || "
+                    "el.getAttribute('aria-disabled') === 'true' || "
+                    "el.classList.contains('disabled')"
+                )
+            except Exception:  # noqa: BLE001 - can't tell; try the click
+                disabled = False
+            if disabled:
+                raise LoginRequired(
+                    "The 'New chat' control is disabled — this is the "
+                    "logged-out landing page, not a signed-in session. "
+                    "Complete Google login via the headed/noVNC handover, "
+                    "then retry."
+                )
+            try:
+                await btn.click(timeout=10_000)
+            except PlaywrightTimeoutError:
+                # A timeout here on a page that is not positively logged
+                # in is a login problem, not a slow click — report it as
+                # such instead of leaking the raw Playwright dump.
+                if await self._detect_login(page) is not True:
+                    raise LoginRequired(
+                        "'New chat' click timed out and the page shows "
+                        "no signed-in UI. Complete Google login via the "
+                        "headed/noVNC handover, then retry."
+                    ) from None
+                raise GeminiTimeout(
+                    "'New chat' click timed out after 10s on a page that "
+                    "appears logged in; the UNVERIFIED new-chat selector "
+                    "may not match the live DOM."
+                ) from None
+            await page.wait_for_load_state("domcontentloaded")
             return {"chat_id": None, "url": page.url,
                     "note": "chat_id is assigned by Gemini after first send"}
 

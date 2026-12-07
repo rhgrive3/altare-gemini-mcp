@@ -26,6 +26,7 @@ import os
 
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
+from fastmcp.utilities.types import Image
 
 from gemini_driver import GeminiDriver, LoginRequired
 
@@ -69,6 +70,31 @@ async def browser_recover() -> dict:
     """Restart the Chromium context (same persistent profile) and report status."""
     try:
         return await driver.recover()
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+
+
+@mcp.tool
+async def browser_screenshot() -> Image | dict:
+    """Screenshot of the browser's current/main page — whatever is open
+    right now, no chat required. Launches the browser if it is down.
+    Returns PNG image content (or an error dict)."""
+    try:
+        png = await driver.main_screenshot()
+        return Image(data=png, format="png")
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+
+
+@mcp.tool
+async def browser_page_info() -> dict:
+    """Describe the browser's current/main page, for selector
+    calibration: {url, title, visible_text_sample (first ~2000 chars of
+    visible text), elements (up to ~60 visible buttons/links/inputs with
+    text / aria-label / placeholder)}. Launches the browser if it is
+    down. No chat required — works on the logged-out landing page."""
+    try:
+        return await driver.page_info()
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
