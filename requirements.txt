@@ -1,2 +1,6 @@
 fastmcp>=2.0
 playwright==1.65.3
+# websockify is intentionally NOT a dependency: server.py implements the
+# VNC WebSocket relay itself as an ASGI endpoint on the MCP port
+# (Altare Docker Apps expose only one port). websockify served as the
+# reference design for that relay.

@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shutil
 import time
 from dataclasses import dataclass, field
 
@@ -37,7 +38,10 @@ GEMINI_BASE = "https://gemini.google.com"
 GEMINI_APP = GEMINI_BASE + "/app"
 
 # ---------------------------------------------------------------------------
-# Selectors. ALL UNVERIFIED against the live DOM as of 2026-12-07.
+# Selectors. Most are UNVERIFIED against the live DOM; the sign-in
+# affordances and the Chat/Task toggle were CALIBRATED against the live
+# logged-out DOM on 2026-12-08 (see their comments) and still need
+# post-login confirmation.
 # ---------------------------------------------------------------------------
 
 # The prompt input is a contenteditable rich-textarea in the Gemini app.
@@ -57,15 +61,28 @@ SEL_NEW_CHAT = 'a[aria-label*="New chat"], button[aria-label*="New chat"]'
 SEL_CHAT_LIST_LINKS = 'nav a[href*="/app/"]'
 # Response containers; the last one is the latest reply. UNVERIFIED
 SEL_RESPONSE = 'model-response, .model-response-text, message-content'
-# Sign-in affordance shown when logged out: a visible "Sign in" button /
-# link, or a ServiceLogin link. Only VISIBLE matches count — signed-in
-# pages also contain hidden accounts.google.com links (account menu), so
-# raw presence in the DOM proves nothing. UNVERIFIED
-SEL_SIGN_IN = (
-    'a[aria-label*="Sign in"], button[aria-label*="Sign in"], '
-    'a[href*="ServiceLogin"], '
-    'a[aria-label*="ログイン"], button[aria-label*="ログイン"]'
+# Sign-in affordances shown when logged out. Only VISIBLE matches count
+# — signed-in pages also contain hidden accounts.google.com links
+# (account menu), so raw presence in the DOM proves nothing.
+# CALIBRATED 2026-12-08 against the live logged-out DOM of
+# https://gemini.google.com/app: the page renders an <a> "Sign in"
+# (href="#"), two <button> "Sign in", and the hint text "Sign in to save
+# activity". (The previous aria-label-based selector missed all of
+# these, so a logged-out page could report logged_in=None.)
+# Playwright's :text-is() matches elements whose whitespace-normalised
+# visible text is EXACTLY the given string — "Sign in", not longer
+# labels that merely contain it.
+SEL_SIGN_IN_BUTTONS = (
+    'a:text-is("Sign in"), button:text-is("Sign in"), '
+    'a:text-is("ログイン"), button:text-is("ログイン")'
 )
+# Any visible element containing this hint text. :text() matches the
+# smallest element containing the substring.
+SEL_SIGN_IN_HINT = ':text("Sign in to save activity")'
+# Legacy fallback: a visible ServiceLogin link also proves logged-out.
+SEL_SIGN_IN_LINK = 'a[href*="ServiceLogin"]'
+# _detect_login() checks each of these in turn.
+SIGN_IN_SELECTORS = (SEL_SIGN_IN_BUTTONS, SEL_SIGN_IN_HINT, SEL_SIGN_IN_LINK)
 # Google account avatar / account button in the top bar — only rendered
 # for a signed-in session. This is the positive evidence that login
 # detection requires before it may report logged_in=True. UNVERIFIED
@@ -77,10 +94,21 @@ SEL_ACCOUNT_AVATAR = (
 # File upload: the "+" / attach button and the hidden file input. UNVERIFIED
 SEL_ATTACH_BUTTON = 'button[aria-label*="Upload"], button[aria-label*="Attach"]'
 SEL_FILE_INPUT = 'input[type="file"]'
-# Task-mode toggle: in the user's Gemini UI, new chats can be switched to
-# "Task" mode via a Chat/Task toggle near the input. Exact control and label
-# are UNVERIFIED — this is the single most fragile part of the automation.
-SEL_TASK_TOGGLE = 'button[aria-label*="Task"], [data-test-id*="task"]'  # UNVERIFIED
+# Task-mode toggle. CALIBRATED (logged-out DOM, 2026-12-08): the Gemini
+# landing page renders separate buttons whose exact visible text is
+# "Chat" and "Task" (the Chat/Task toggle), plus a mode picker button
+# whose aria-label starts with "Open mode picker" (observed:
+# "Open mode picker, currently Auto"). Still UNVERIFIED for the
+# logged-in flow — post-login testing must confirm the same buttons
+# exist on a fresh chat and that clicking "Task" actually switches the
+# chat into Task mode. This remains the most fragile part of the
+# automation.
+SEL_TASK_BUTTON = 'button:text-is("Task")'
+SEL_CHAT_BUTTON = 'button:text-is("Chat")'
+# The mode picker is NOT the model picker (see SEL_MODEL_PICKER): it
+# switches interaction mode (Auto/...). Recorded from the logged-out
+# DOM; not used for model selection.
+SEL_MODE_PICKER = 'button[aria-label^="Open mode picker"]'
 
 CHAT_URL_RE = re.compile(r"/app/([0-9a-f]{8,})")
 
@@ -135,30 +163,56 @@ class ChatSession:
 class GeminiDriver:
     """Owns the Playwright persistent context and one Page per chat."""
 
+    # X display / VNC endpoint used by the noVNC login handover.
+    # x11vnc binds localhost only; the outside world reaches it solely
+    # through the token-gated WebSocket relay in server.py.
+    VNC_DISPLAY = ":99"
+    VNC_PORT = 5900
+    VNC_WIDTH = 1280
+    VNC_HEIGHT = 900
+
     def __init__(self, profile_dir: str, headless: bool = True) -> None:
         self.profile_dir = profile_dir
-        self.headless = headless
+        self.headless = headless  # base mode (env HEADLESS)
         self._pw: Playwright | None = None
         self._ctx: BrowserContext | None = None
         self._chats: dict[str, ChatSession] = {}
         self._lock = asyncio.Lock()
+        self._login_mode = False
+        self._xvfb_proc: asyncio.subprocess.Process | None = None
+        self._x11vnc_proc: asyncio.subprocess.Process | None = None
 
     # -- lifecycle ---------------------------------------------------------
 
-    async def start(self) -> None:
+    async def start(self, headless: bool | None = None) -> None:
+        """Launch the persistent context if not already running.
+
+        `headless=None` uses the base mode from construction; the login
+        handover passes False explicitly (headed, under Xvfb).
+        """
         if self._ctx is not None:
             return
+        if headless is None:
+            headless = self.headless
         os.makedirs(self.profile_dir, exist_ok=True)
         self._pw = await async_playwright().start()
+        launch_kwargs: dict = {}
+        if not headless:
+            # Headed Chromium needs the Xvfb display started by
+            # login_start(); pass it explicitly so it does not depend
+            # on this process's inherited environment.
+            launch_kwargs["env"] = {
+                **os.environ, "DISPLAY": self.VNC_DISPLAY}
         self._ctx = await self._pw.chromium.launch_persistent_context(
             self.profile_dir,
-            headless=self.headless,
+            headless=headless,
             args=[
                 "--no-sandbox",  # containers on Altare run without userns
                 "--disable-dev-shm-usage",  # /dev/shm is tiny in containers
                 "--disable-gpu",
             ],
-            viewport={"width": 1280, "height": 900},
+            viewport={"width": self.VNC_WIDTH, "height": self.VNC_HEIGHT},
+            **launch_kwargs,
         )
 
     async def close(self) -> None:
@@ -176,9 +230,126 @@ class GeminiDriver:
         await self.start()
         return await self.status()
 
+    # -- noVNC login handover ----------------------------------------------
+    #
+    # The persistent profile starts logged out and automation never types
+    # Google credentials. For the first login (or any re-login), the user
+    # drives a HEADED Chromium themselves through noVNC:
+    #   login_start() -> headless browser stops (profile lock released),
+    #     Xvfb + x11vnc start, headed Chromium opens on the same profile.
+    #   The user connects to /vnc/ (token-gated, see server.py) and logs
+    #     in to Google interactively.
+    #   login_done()  -> headed browser and VNC stack stop, the normal
+    #     headless browser relaunches on the same (now logged-in) profile.
+
+    async def _start_vnc_stack(self) -> None:
+        xvfb = shutil.which("Xvfb")
+        x11vnc = shutil.which("x11vnc")
+        if not xvfb or not x11vnc:
+            raise RuntimeError(
+                "Xvfb/x11vnc not found in this image — the login "
+                "handover needs the xvfb and x11vnc packages installed "
+                "(see Dockerfile)."
+            )
+        if self._xvfb_proc is None or self._xvfb_proc.returncode is not None:
+            self._xvfb_proc = await asyncio.create_subprocess_exec(
+                xvfb, self.VNC_DISPLAY,
+                "-screen", "0",
+                f"{self.VNC_WIDTH}x{self.VNC_HEIGHT}x24",
+                "-nolisten", "tcp",
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            socket_path = f"/tmp/.X11-unix/X{self.VNC_DISPLAY[1:]}"
+            for _ in range(50):
+                if os.path.exists(socket_path):
+                    break
+                if self._xvfb_proc.returncode is not None:
+                    raise RuntimeError("Xvfb exited during startup")
+                await asyncio.sleep(0.2)
+            else:
+                raise RuntimeError("Xvfb display socket did not appear")
+        if self._x11vnc_proc is None or self._x11vnc_proc.returncode is not None:
+            self._x11vnc_proc = await asyncio.create_subprocess_exec(
+                x11vnc,
+                "-display", self.VNC_DISPLAY,
+                "-rfbport", str(self.VNC_PORT),
+                "-localhost",  # loopback only; relay in server.py is the gate
+                "-nopw",       # no VNC password — HTTP layer gates access
+                "-forever", "-shared", "-quiet",
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            for _ in range(50):
+                try:
+                    reader, writer = await asyncio.open_connection(
+                        "127.0.0.1", self.VNC_PORT)
+                except OSError:
+                    if self._x11vnc_proc.returncode is not None:
+                        raise RuntimeError("x11vnc exited during startup")
+                    await asyncio.sleep(0.2)
+                    continue
+                writer.close()
+                break
+            else:
+                raise RuntimeError("x11vnc did not start listening")
+
+    async def _stop_vnc_stack(self) -> None:
+        for proc in (self._x11vnc_proc, self._xvfb_proc):
+            if proc is not None and proc.returncode is None:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5)
+                except asyncio.TimeoutError:
+                    proc.kill()
+        self._x11vnc_proc = None
+        self._xvfb_proc = None
+
+    async def login_start(self) -> dict:
+        """Enter login-handover mode: headed Chromium under Xvfb/x11vnc
+        on the same persistent profile, opened on the Gemini app. The
+        caller (server.py) exposes it at /vnc/ behind the MCP token."""
+        async with self._lock:
+            # Closing the headless context releases the profile lock so
+            # the headed instance can use the same profile dir.
+            await self.close()
+            await self._start_vnc_stack()
+            self._login_mode = True
+            try:
+                await self.start(headless=False)
+                page = await self._any_page()
+                await page.goto(GEMINI_APP, wait_until="domcontentloaded",
+                                timeout=60_000)
+            except Exception:
+                self._login_mode = False
+                await self.close()
+                await self._stop_vnc_stack()
+                raise
+            return {
+                "status": "login_mode",
+                "vnc_path": "/vnc/",
+                "url": page.url,
+                "note": "Headed Chromium is open on the Gemini app. "
+                        "Connect to /vnc/ with the MCP token, log in to "
+                        "Google interactively, then call "
+                        "browser_login_done.",
+            }
+
+    async def login_done(self) -> dict:
+        """Leave login-handover mode: stop the headed browser and the
+        VNC stack, relaunch the normal headless browser on the same
+        profile, and report the resulting status."""
+        async with self._lock:
+            await self.close()
+            self._login_mode = False
+            await self._stop_vnc_stack()
+            await self.start()
+            return await self.status()
+
     async def status(self) -> dict:
         if self._ctx is None:
-            return {"browser": "down", "logged_in": None, "open_chats": []}
+            return {"browser": "down", "logged_in": None,
+                    "login_mode": self._login_mode, "open_chats": []}
         page = await self._any_page()
         logged_in: bool | None = None
         try:
@@ -190,6 +361,7 @@ class GeminiDriver:
         return {
             "browser": "up",
             "logged_in": logged_in,
+            "login_mode": self._login_mode,
             "profile_dir": self.profile_dir,
             "open_chats": sorted(self._chats.keys()),
         }
@@ -238,8 +410,9 @@ class GeminiDriver:
         """
         if "accounts.google.com" in (page.url or ""):
             return False
-        if await self._any_visible(page, SEL_SIGN_IN):
-            return False
+        for selector in SIGN_IN_SELECTORS:
+            if await self._any_visible(page, selector):
+                return False
         if await self._any_visible(page, SEL_ACCOUNT_AVATAR):
             return True
         return None
@@ -382,22 +555,34 @@ class GeminiDriver:
                 "title": await page.title()}
 
     async def set_task_mode(self, page: Page, enabled: bool) -> dict:
-        """Toggle Gemini Task mode on a fresh chat page.
+        """Switch Gemini between Chat and Task mode on a chat page.
 
-        UNVERIFIED: the exact control differs between Gemini UI variants
-        (a Chat/Task pill toggle under the input in the user's UI). This
-        tries the toggle selector and reports what it found instead of
+        The toggle is a pair of buttons with exact visible text "Chat"
+        / "Task" — calibrated against the logged-out DOM on 2026-12-08,
+        still UNVERIFIED for the logged-in flow. This clicks the target
+        button when present and reports what it found instead of
         pretending success.
         """
-        toggle = page.locator(SEL_TASK_TOGGLE)
+        selector = SEL_TASK_BUTTON if enabled else SEL_CHAT_BUTTON
+        label = "Task" if enabled else "Chat"
+        toggle = page.locator(selector)
         if await toggle.count() == 0:
             return {"task_mode": None,
-                    "warning": "Task toggle not found (UNVERIFIED selector); "
-                               "confirm the live DOM before relying on this."}
-        # TODO(live-dom): read the toggle's selected state and only click
-        # when it differs from `enabled`.
+                    "warning": f"{label!r} button not found; selector was "
+                               "calibrated on the logged-out DOM only — "
+                               "confirm the live logged-in DOM before "
+                               "relying on this."}
+        # TODO(live-dom): read which of Chat/Task is currently selected
+        # and only click when it differs from `enabled`.
         await toggle.first.click()
-        return {"task_mode": enabled, "warning": "toggled via UNVERIFIED selector"}
+        result: dict = {
+            "task_mode": enabled,
+            "warning": "clicked the button calibrated on the logged-out "
+                       "DOM; logged-in behaviour UNVERIFIED.",
+        }
+        if await page.locator(SEL_MODE_PICKER).count() > 0:
+            result["mode_picker_seen"] = True
+        return result
 
     async def set_model(self, page: Page, model: str) -> dict:
         """Select a model in the picker by visible label (e.g. 'Neon').

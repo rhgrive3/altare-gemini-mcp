@@ -36,9 +36,9 @@ MCP client ──HTTPS──▶ Altare Docker App  https://<app>.go.altare.globa
 
 | File | Role |
 | --- | --- |
-| `server.py` | FastMCP server, bearer auth, tool definitions |
-| `gemini_driver.py` | Playwright automation of gemini.google.com; all selectors centralised at the top, marked UNVERIFIED |
-| `Dockerfile` | Playwright Python base image + app |
+| `server.py` | FastMCP server, bearer auth, tool definitions, token-gated noVNC HTTP/WebSocket layer |
+| `gemini_driver.py` | Playwright automation of gemini.google.com; all selectors centralised at the top, with calibration status noted per selector; Xvfb/x11vnc login-mode management |
+| `Dockerfile` | Playwright Python base image + Xvfb/x11vnc + pinned noVNC client |
 | `research.md` | Altare / FastMCP / ChatGPT-connector research with sources |
 
 ## Tools
@@ -48,7 +48,9 @@ MCP client ──HTTPS──▶ Altare Docker App  https://<app>.go.altare.globa
 `gemini_switch_chat(chat_id)`, `gemini_upload_file(chat_id, path)`,
 `gemini_download_latest(chat_id)` *(stub — lists links only)*,
 `gemini_screenshot(chat_id)`, `gemini_stop(chat_id)`,
-`browser_status()`, `browser_recover()`.
+`browser_status()`, `browser_recover()`, `browser_screenshot()`,
+`browser_page_info()`, `browser_login_start()`, `browser_login_done()`
+(15 tools).
 
 ## Environment variables
 
@@ -59,6 +61,7 @@ MCP client ──HTTPS──▶ Altare Docker App  https://<app>.go.altare.globa
 | `UPLOAD_DIR` | no | `/data/files` | Only files under here can be attached via `gemini_upload_file`. |
 | `PORT` | no | `8000` | Listen port (Altare injects its own for Docker Apps). |
 | `HEADLESS` | no | `1` | `0` = headed mode for the login handover (with noVNC, below). |
+| `NOVNC_DIR` | no | `/opt/novnc` | noVNC static client files (baked into the image at build time). |
 
 ## Deploy on Altare (console)
 
@@ -72,22 +75,42 @@ MCP client ──HTTPS──▶ Altare Docker App  https://<app>.go.altare.globa
 5. Verify from any MCP client that sends a bearer header, e.g.:
    `claude mcp add --transport http gemini https://<app>.go.altare.global/mcp --header "Authorization: Bearer <MCP_TOKEN>"`
 
-## Getting the Google login into the profile (handover plan)
+## Getting the Google login into the profile (noVNC handover)
 
 The profile starts empty and **automation never types Google credentials**.
-First login is a human handover:
+First login (and any re-login) is a human handover, implemented in the
+server itself:
 
-- **Planned:** run the same image with `HEADLESS=0` plus a noVNC sidecar
-  (Xvfb + x11vnc + websockify) *temporarily*, protected by the same token /
-  a one-time password, let the user log in to Google in the visible browser,
-  then switch back to headless. The session persists in `/data/profile`.
-- **Simpler alternative for first setup:** run the stack locally (or in an
-  Altare Sandbox) headed, log in, then copy the profile directory into the
-  Docker App's `/data/profile` via the console file manager / SFTP.
-- Google may still challenge (device verification, "Verify it's you") —
-  that is exactly why the login must be done by the user interactively.
-- Cookies/session live only inside the Altare data folder. Never export the
-  profile anywhere else; treat it like a password.
+1. Call the MCP tool `browser_login_start()`. The headless browser stops
+   (releasing the profile lock), Xvfb + x11vnc start, and Chromium
+   relaunches **headed** on the same persistent profile, open on the
+   Gemini app.
+2. Open `https://<app>.go.altare.global/vnc/?token=<MCP_TOKEN>` in any
+   browser. The noVNC client connects through the WebSocket relay at
+   `/vnc/websockify` on the same port. Log in to Google interactively —
+   Google may challenge (device verification, "Verify it's you"); that
+   is exactly why this step is manual.
+3. Call `browser_login_done()`. The headed browser and the VNC stack
+   stop, the normal headless browser relaunches on the same profile,
+   and the tool returns the new `browser_status`.
+
+Security notes:
+
+- The VNC path is reachable **only with the MCP token**: `/vnc/` and
+  its assets check the token (query param, bearer header, or the
+  HttpOnly cookie the index page sets), and the WebSocket relay closes
+  unauthenticated connections (code 4401) before any byte reaches VNC.
+- x11vnc itself runs **passwordless but binds localhost only**
+  (`-localhost`); the token-gated relay in `server.py` is the single
+  entry point. websockify is not used — the relay is an ASGI WebSocket
+  endpoint bridging to `127.0.0.1:5900`, so no second public port is
+  needed (Altare Docker Apps expose exactly one).
+- Login mode is **temporary and user-driven**: it exists only between
+  `browser_login_start()` and `browser_login_done()`. Don't leave it
+  running unattended.
+- Cookies/session live only inside the Altare data folder
+  (`/data/profile`). Never export the profile anywhere else; treat it
+  like a password.
 
 Note: automating a consumer web UI sits in a grey area of Google's terms;
 this is for the account owner's own use, at their own risk, at human-like

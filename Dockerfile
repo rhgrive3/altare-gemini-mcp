@@ -18,12 +18,31 @@ ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PROFILE_DIR=/data/profile \
     UPLOAD_DIR=/data/files \
+    NOVNC_DIR=/opt/novnc \
     PORT=8000
 
 WORKDIR /app
 
 COPY requirements.txt .
 RUN pip install -r requirements.txt
+
+# Login handover (noVNC): Xvfb + x11vnc run the headed browser for the
+# interactive Google login; the noVNC tarball provides static client
+# files only — the WebSocket relay lives in server.py, so no websockify
+# daemon (and no second port) is needed.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        xvfb x11vnc curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL \
+        https://github.com/novnc/noVNC/archive/refs/tags/v1.5.0.tar.gz \
+        -o /tmp/novnc.tar.gz \
+    && echo "6a73e41f98388a5348b7902f54b02d177cb73b7e5eb0a7a0dcf688cc2c79b42a  /tmp/novnc.tar.gz" | sha256sum -c - \
+    && mkdir -p /opt/novnc \
+    && tar xzf /tmp/novnc.tar.gz -C /opt/novnc --strip-components=1 \
+    && rm -rf /tmp/novnc.tar.gz \
+        /opt/novnc/tests /opt/novnc/docs /opt/novnc/po \
+        /opt/novnc/snap /opt/novnc/.github
 
 COPY server.py gemini_driver.py ./
 

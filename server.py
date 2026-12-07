@@ -17,16 +17,31 @@ Env vars:
   PORT         listen port (default 8000; Altare injects its own)
   HEADLESS     "1" (default) or "0" for the headed/noVNC handover mode
   UPLOAD_DIR   where gemini_upload_file may read files from (default /data/files)
+  NOVNC_DIR    noVNC static files (default /opt/novnc, baked into the image)
+
+Login handover: browser_login_start() puts the driver into a headed
+mode under Xvfb + x11vnc (localhost only, no VNC password). The noVNC
+web client is served on this same port at /vnc/ and the VNC stream is
+relayed over a WebSocket at /vnc/websockify — both gated by MCP_TOKEN
+(query param, bearer header, or the cookie set by the /vnc/ page).
+See README "Getting the Google login into the profile".
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import hmac
 import os
+from pathlib import Path
 
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from fastmcp.utilities.types import Image
+from starlette.requests import Request
+from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse
+from starlette.routing import WebSocketRoute
+from starlette.websockets import WebSocket
 
 from gemini_driver import GeminiDriver, LoginRequired
 
@@ -38,6 +53,9 @@ PROFILE_DIR = os.environ.get("PROFILE_DIR", "/data/profile")
 UPLOAD_DIR = os.environ.get("UPLOAD_DIR", "/data/files")
 PORT = int(os.environ.get("PORT", "8000"))
 HEADLESS = os.environ.get("HEADLESS", "1") != "0"
+NOVNC_DIR = Path(os.environ.get("NOVNC_DIR", "/opt/novnc"))
+VNC_HOST, VNC_PORT = "127.0.0.1", GeminiDriver.VNC_PORT
+VNC_COOKIE = "vnc_token"
 
 verifier = StaticTokenVerifier(
     tokens={TOKEN: {"client_id": "owner", "scopes": ["gemini:use"]}},
@@ -70,6 +88,32 @@ async def browser_recover() -> dict:
     """Restart the Chromium context (same persistent profile) and report status."""
     try:
         return await driver.recover()
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+
+
+@mcp.tool
+async def browser_login_start() -> dict:
+    """Start the Google-login handover: stop the headless browser,
+    start Xvfb + x11vnc (localhost only), and relaunch Chromium HEADED
+    on the same persistent profile, open on the Gemini app.
+
+    Then open /vnc/ on this server (with the MCP token) in a browser
+    and log in to Google interactively — automation never types Google
+    credentials. Finish with browser_login_done()."""
+    try:
+        return await driver.login_start()
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+
+
+@mcp.tool
+async def browser_login_done() -> dict:
+    """End the login handover: close the headed browser, stop the VNC
+    stack, relaunch the normal headless browser on the same profile,
+    and return browser_status."""
+    try:
+        return await driver.login_done()
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
@@ -210,5 +254,150 @@ async def gemini_screenshot(chat_id: str) -> dict:
         return _err(exc)
 
 
+# ---------------------------------------------------------------------------
+# noVNC login-handover HTTP layer (same port as the MCP endpoint)
+#
+# Access is gated by MCP_TOKEN at THIS layer — via ?token=, the
+# Authorization bearer header, or the cookie the /vnc/ index sets —
+# because x11vnc itself runs passwordless (it binds localhost only and
+# is reachable from outside solely through the WebSocket relay below).
+# websockify is deliberately NOT used: the relay is a small ASGI
+# WebSocket endpoint bridging to 127.0.0.1:5900, so no second public
+# port is needed (Altare Docker Apps expose exactly one).
+# ---------------------------------------------------------------------------
+
+def _token_ok(request: Request) -> bool:
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        if hmac.compare_digest(auth[7:].strip(), TOKEN):
+            return True
+    query_token = request.query_params.get("token", "")
+    if query_token and hmac.compare_digest(query_token, TOKEN):
+        return True
+    cookie_token = request.cookies.get(VNC_COOKIE, "")
+    if cookie_token and hmac.compare_digest(cookie_token, TOKEN):
+        return True
+    return False
+
+
+@mcp.custom_route("/vnc/", methods=["GET"], include_in_schema=False)
+async def vnc_index(request: Request) -> HTMLResponse | PlainTextResponse:
+    """Serve the noVNC client (vnc_lite.html). Token required; a valid
+    visit also sets the gate cookie so the client's static assets and
+    its WebSocket (which cannot carry custom headers) are authorised."""
+    if not _token_ok(request):
+        return PlainTextResponse("unauthorized", status_code=401)
+    index = NOVNC_DIR / "vnc_lite.html"
+    if not index.is_file():
+        return PlainTextResponse(
+            "noVNC client files not found in this image", status_code=503)
+    html = index.read_text(encoding="utf-8")
+    # Point the client's default WebSocket path at our relay route.
+    # (If this string ever drifts in a future noVNC release, the
+    # /websockify alias route below still matches the old default.)
+    html = html.replace(
+        "readQueryVariable('path', 'websockify')",
+        "readQueryVariable('path', 'vnc/websockify')",
+    )
+    response = HTMLResponse(html)
+    response.set_cookie(VNC_COOKIE, TOKEN, path="/", httponly=True,
+                        samesite="lax")
+    return response
+
+
+@mcp.custom_route("/vnc/{path:path}", methods=["GET"], include_in_schema=False)
+async def vnc_static(request: Request) -> FileResponse | PlainTextResponse:
+    """Serve noVNC static assets (core/, app/, vendor/, ...) under the
+    same token gate, with path traversal out of NOVNC_DIR refused."""
+    if not _token_ok(request):
+        return PlainTextResponse("unauthorized", status_code=401)
+    rel = request.path_params["path"]
+    target = (NOVNC_DIR / rel).resolve()
+    if not str(target).startswith(str(NOVNC_DIR.resolve()) + os.sep):
+        return PlainTextResponse("not found", status_code=404)
+    if not target.is_file():
+        return PlainTextResponse("not found", status_code=404)
+    return FileResponse(target)
+
+
+async def vnc_websockify(websocket: WebSocket) -> None:
+    """Relay one WebSocket to x11vnc on 127.0.0.1:5900 (RFB bytes both
+    ways). Token-gated like the HTTP routes; a bad gate closes with
+    4401 before any byte reaches the VNC server."""
+    if not _token_ok(websocket):
+        await websocket.close(code=4401)
+        return
+    # noVNC offers the "binary" subprotocol; browsers require the
+    # server to select one of the offered subprotocols.
+    offered = websocket.headers.get("sec-websocket-protocol", "")
+    offered_list = [p.strip() for p in offered.split(",") if p.strip()]
+    subprotocol = ("binary" if "binary" in offered_list
+                   else offered_list[0] if offered_list else None)
+    await websocket.accept(subprotocol=subprotocol)
+    try:
+        reader, writer = await asyncio.open_connection(VNC_HOST, VNC_PORT)
+    except OSError:
+        await websocket.close(code=4502)  # VNC server not running
+        return
+
+    async def ws_to_tcp() -> None:
+        try:
+            while True:
+                message = await websocket.receive()
+                if message["type"] == "websocket.disconnect":
+                    break
+                data = message.get("bytes")
+                if data is None and message.get("text") is not None:
+                    data = message["text"].encode()
+                if data:
+                    writer.write(data)
+                    await writer.drain()
+        except Exception:  # noqa: BLE001 - any failure ends the relay
+            pass
+        finally:
+            try:
+                writer.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def tcp_to_ws() -> None:
+        try:
+            while True:
+                data = await reader.read(65536)
+                if not data:
+                    break
+                await websocket.send_bytes(data)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            try:
+                await websocket.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    tasks = [asyncio.ensure_future(ws_to_tcp()),
+             asyncio.ensure_future(tcp_to_ws())]
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for task in tasks:
+            task.cancel()
+
+
+def build_app():
+    """The ASGI app: FastMCP streamable-HTTP (bearer auth intact) plus
+    the /vnc WebSocket relay routes appended to its router."""
+    app = mcp.http_app(path="/mcp", transport="streamable-http")
+    app.router.routes.append(
+        WebSocketRoute("/vnc/websockify", vnc_websockify))
+    # Alias matching noVNC's built-in default path, in case the index
+    # page's path patch above ever stops applying.
+    app.router.routes.append(
+        WebSocketRoute("/websockify", vnc_websockify))
+    return app
+
+
 if __name__ == "__main__":
-    mcp.run(transport="streamable-http", host="0.0.0.0", port=PORT)
+    import uvicorn
+
+    uvicorn.run(build_app(), host="0.0.0.0", port=PORT)
