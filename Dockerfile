@@ -33,8 +33,12 @@ RUN pip install -r requirements.txt
 # It is copied, not downloaded, so the build has no extra network
 # dependency. Static files only — the WebSocket relay lives in
 # server.py, so no websockify daemon (and no second port) is needed.
+# DEBIAN_FRONTEND=noninteractive is REQUIRED: x11vnc pulls in tzdata,
+# whose postinst otherwise prompts for a geographic area on stdin and
+# hangs the build forever (observed: two builds stalled ~50 min there).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
+    && DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC \
+        apt-get install -y --no-install-recommends \
         xvfb x11vnc \
     && rm -rf /var/lib/apt/lists/*
 
