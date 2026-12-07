@@ -38,7 +38,7 @@ MCP client ──HTTPS──▶ Altare Docker App  https://<app>.go.altare.globa
 | --- | --- |
 | `server.py` | FastMCP server, bearer auth, tool definitions, token-gated noVNC HTTP/WebSocket layer |
 | `gemini_driver.py` | Playwright automation of gemini.google.com; all selectors centralised at the top, with calibration status noted per selector; Xvfb/x11vnc login-mode management |
-| `Dockerfile` | Playwright Python base image + Xvfb/x11vnc + pinned noVNC client |
+| `Dockerfile` | Playwright Python base image + Xvfb/x11vnc; copies the vendored noVNC client from `novnc/` |
 | `research.md` | Altare / FastMCP / ChatGPT-connector research with sources |
 
 ## Tools
