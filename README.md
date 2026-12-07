@@ -37,8 +37,8 @@ MCP client ──HTTPS──▶ Altare Docker App  https://<app>.go.altare.globa
 | File | Role |
 | --- | --- |
 | `server.py` | FastMCP server, bearer auth, tool definitions, token-gated noVNC HTTP/WebSocket layer |
-| `gemini_driver.py` | Playwright automation of gemini.google.com; all selectors centralised at the top, with calibration status noted per selector; Xvfb/x11vnc login-mode management |
-| `Dockerfile` | Playwright Python base image + Xvfb/x11vnc; copies the vendored noVNC client from `novnc/` |
+| `gemini_driver.py` | Playwright automation of gemini.google.com; all selectors centralised at the top, with calibration status noted per selector; Xvnc (TigerVNC) login-mode management |
+| `Dockerfile` | Playwright Python base image + TigerVNC Xvnc; copies the vendored noVNC client from `novnc/` |
 | `research.md` | Altare / FastMCP / ChatGPT-connector research with sources |
 
 ## Tools
@@ -82,7 +82,7 @@ First login (and any re-login) is a human handover, implemented in the
 server itself:
 
 1. Call the MCP tool `browser_login_start()`. The headless browser stops
-   (releasing the profile lock), Xvfb + x11vnc start, and Chromium
+   (releasing the profile lock), Xvnc (TigerVNC) starts, and Chromium
    relaunches **headed** on the same persistent profile, open on the
    Gemini app.
 2. Open `https://<app>.go.altare.global/vnc/?token=<MCP_TOKEN>` in any
@@ -100,18 +100,23 @@ Security notes:
   its assets check the token (query param, bearer header, or the
   HttpOnly cookie the index page sets), and the WebSocket relay closes
   unauthenticated connections (code 4401) before any byte reaches VNC.
-- x11vnc itself runs **passwordless but binds localhost only**
+- Xvnc itself runs **passwordless but binds localhost only**
   (`-localhost`); the token-gated relay in `server.py` is the single
   entry point. websockify is not used — the relay is an ASGI WebSocket
   endpoint bridging to `127.0.0.1:5901`, so no second public port is
   needed (Altare Docker Apps expose exactly one).
+- Our VNC server is TigerVNC's **Xvnc** (X server and VNC server in
+  one process, no display-attach step). It replaced an Xvfb + x11vnc
+  pair after x11vnc in this container — ours and the platform's alike
+  — accepted TCP connections but never sent the RFB greeting.
 - Our VNC stack uses its **own display `:100` and port `5901`**, on
   purpose: Altare's app wrapper already runs an Xvfb on `:99` and a
   password-protected x11vnc on `5900`, and colliding with those left
   the relay connected but byte-less. `browser_login_start()` verifies
   each step (stale-process sweep → X socket → TCP accept → RFB
-  greeting) and fails loudly, naming the step, instead of reporting a
-  login mode that cannot carry bytes.
+  greeting) and fails loudly, naming the step and quoting the tail of
+  Xvnc's log (`/tmp/xvnc-100.log`), instead of reporting a login mode
+  that cannot carry bytes.
 - Login mode is **temporary and user-driven**: it exists only between
   `browser_login_start()` and `browser_login_done()`. Don't leave it
   running unattended.

@@ -20,7 +20,7 @@ Env vars:
   NOVNC_DIR    noVNC static files (default /opt/novnc, baked into the image)
 
 Login handover: browser_login_start() puts the driver into a headed
-mode under Xvfb + x11vnc (localhost only, no VNC password). The noVNC
+mode under TigerVNC's Xvnc (localhost only, no VNC password). The noVNC
 web client is served on this same port at /vnc/ and the VNC stream is
 relayed over a WebSocket at /vnc/websockify — both gated by MCP_TOKEN
 (query param, bearer header, or the cookie set by the /vnc/ page).
@@ -95,7 +95,7 @@ async def browser_recover() -> dict:
 @mcp.tool
 async def browser_login_start() -> dict:
     """Start the Google-login handover: stop the headless browser,
-    start Xvfb + x11vnc (localhost only), and relaunch Chromium HEADED
+    start Xvnc (TigerVNC, localhost only), and relaunch Chromium HEADED
     on the same persistent profile, open on the Gemini app.
 
     Then open /vnc/ on this server (with the MCP token) in a browser
@@ -259,11 +259,11 @@ async def gemini_screenshot(chat_id: str) -> dict:
 #
 # Access is gated by MCP_TOKEN at THIS layer — via ?token=, the
 # Authorization bearer header, or the cookie the /vnc/ index sets —
-# because x11vnc itself runs passwordless (it binds localhost only and
+# because Xvnc itself runs passwordless (it binds localhost only and
 # is reachable from outside solely through the WebSocket relay below).
 # websockify is deliberately NOT used: the relay is a small ASGI
 # WebSocket endpoint bridging to 127.0.0.1:5901 (the driver's own
-# x11vnc — the platform's x11vnc on 5900 is password-protected and not
+# Xvnc — the platform's x11vnc on 5900 is password-protected and not
 # ours to use), so no second public port is needed (Altare Docker
 # Apps expose exactly one).
 # ---------------------------------------------------------------------------
@@ -329,7 +329,7 @@ def _relay_log(message: str) -> None:
 
 
 async def vnc_websockify(websocket: WebSocket) -> None:
-    """Relay one WebSocket to our x11vnc on 127.0.0.1:5901 (RFB bytes
+    """Relay one WebSocket to our Xvnc on 127.0.0.1:5901 (RFB bytes
     both ways). Token-gated like the HTTP routes; a bad gate closes
     with 4401 before any byte reaches the VNC server.
 

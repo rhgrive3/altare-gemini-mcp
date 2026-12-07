@@ -26,20 +26,25 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
-# Login handover (noVNC): Xvfb + x11vnc run the headed browser for the
-# interactive Google login. The noVNC client (v1.5.0, MPL-2.0 — see
+# Login handover (noVNC): TigerVNC's Xvnc — a single process that is
+# both the X server and the VNC server — runs the headed browser for
+# the interactive Google login. (It replaced an Xvfb + x11vnc pair:
+# x11vnc in this container accepted TCP connections but never sent
+# the RFB greeting, on our port and on the platform's alike.)
+# The noVNC client (v1.5.0, MPL-2.0 — see
 # novnc/LICENSE.txt) is VENDORED under novnc/ in this repo: only the
 # files vnc_lite.html actually needs (vnc_lite.html, core/, vendor/).
 # It is copied, not downloaded, so the build has no extra network
 # dependency. Static files only — the WebSocket relay lives in
 # server.py, so no websockify daemon (and no second port) is needed.
-# DEBIAN_FRONTEND=noninteractive is REQUIRED: x11vnc pulls in tzdata,
-# whose postinst otherwise prompts for a geographic area on stdin and
-# hangs the build forever (observed: two builds stalled ~50 min there).
+# DEBIAN_FRONTEND=noninteractive is REQUIRED: the apt layer pulls in
+# tzdata, whose postinst otherwise prompts for a geographic area on
+# stdin and hangs the build forever (observed: two builds stalled
+# ~50 min there).
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC \
         apt-get install -y --no-install-recommends \
-        xvfb x11vnc \
+        tigervnc-standalone-server \
     && rm -rf /var/lib/apt/lists/*
 
 COPY server.py gemini_driver.py ./
