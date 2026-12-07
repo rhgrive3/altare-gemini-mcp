@@ -32,8 +32,10 @@ RUN pip install -r requirements.txt
 # x11vnc in this container accepted TCP connections but never sent
 # the RFB greeting, on our port and on the platform's alike.)
 # The noVNC client (v1.5.0, MPL-2.0 — see
-# novnc/LICENSE.txt) is VENDORED under novnc/ in this repo: only the
-# files vnc_lite.html actually needs (vnc_lite.html, core/, vendor/).
+# novnc/LICENSE.txt) is VENDORED under novnc/ in this repo: the full
+# client (vnc.html + app/) served at /vnc/, the lite client
+# (vnc_lite.html) kept as a fallback at /vnc/lite, and the shared
+# core/ + vendor/ both need — reference closure machine-verified.
 # It is copied, not downloaded, so the build has no extra network
 # dependency. Static files only — the WebSocket relay lives in
 # server.py, so no websockify daemon (and no second port) is needed.

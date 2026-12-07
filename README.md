@@ -85,9 +85,12 @@ server itself:
    (releasing the profile lock), Xvnc (TigerVNC) starts, and Chromium
    relaunches **headed** on the same persistent profile, open on the
    Gemini app.
-2. Open `https://<app>.go.altare.global/vnc/?token=<MCP_TOKEN>` in any
-   browser. The noVNC client connects through the WebSocket relay at
-   `/vnc/websockify` on the same port. Log in to Google interactively —
+2. Open `https://<app>.go.altare.global/vnc/?token=<MCP_TOKEN>&path=vnc/websockify&autoconnect=true`
+   in any browser. `/vnc/` serves the full noVNC client (toolbar,
+   extra keys, on-screen keyboard — the minimal lite client remains at
+   `/vnc/lite` as a fallback); its `ui.js` takes the WebSocket path
+   from the `path` query parameter, and the client connects through
+   the WebSocket relay at `/vnc/websockify` on the same port. Log in to Google interactively —
    Google may challenge (device verification, "Verify it's you"); that
    is exactly why this step is manual.
 3. Call `browser_login_done()`. The headed browser and the VNC stack

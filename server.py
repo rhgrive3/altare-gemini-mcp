@@ -282,11 +282,39 @@ def _token_ok(request: Request) -> bool:
     return False
 
 
+def _set_gate_cookie(response: HTMLResponse) -> HTMLResponse:
+    response.set_cookie(VNC_COOKIE, TOKEN, path="/", httponly=True,
+                        samesite="lax")
+    return response
+
+
 @mcp.custom_route("/vnc/", methods=["GET"], include_in_schema=False)
 async def vnc_index(request: Request) -> HTMLResponse | PlainTextResponse:
-    """Serve the noVNC client (vnc_lite.html). Token required; a valid
+    """Serve the FULL noVNC client (vnc.html — toolbar, extra-keys and
+    on-screen keyboard, as in Codespaces). Token required; a valid
     visit also sets the gate cookie so the client's static assets and
-    its WebSocket (which cannot carry custom headers) are authorised."""
+    its WebSocket (which cannot carry custom headers) are authorised.
+
+    No patching needed: the full client's ui.js reads its WebSocket
+    path from the `path` URL query parameter (initSetting ->
+    WebUtil.getConfigVar, fragment then query string, default
+    'websockify'), so the handed-out URL carries
+    ?path=vnc/websockify and the client connects to our relay route.
+    """
+    if not _token_ok(request):
+        return PlainTextResponse("unauthorized", status_code=401)
+    index = NOVNC_DIR / "vnc.html"
+    if not index.is_file():
+        return PlainTextResponse(
+            "noVNC client files not found in this image", status_code=503)
+    return _set_gate_cookie(HTMLResponse(index.read_text(encoding="utf-8")))
+
+
+@mcp.custom_route("/vnc/lite", methods=["GET"], include_in_schema=False)
+async def vnc_lite(request: Request) -> HTMLResponse | PlainTextResponse:
+    """Fallback: the minimal noVNC client (vnc_lite.html), same token
+    gate and cookie as the full client. Registered before the
+    /vnc/{path:path} catch-all so the exact path wins."""
     if not _token_ok(request):
         return PlainTextResponse("unauthorized", status_code=401)
     index = NOVNC_DIR / "vnc_lite.html"
@@ -294,17 +322,14 @@ async def vnc_index(request: Request) -> HTMLResponse | PlainTextResponse:
         return PlainTextResponse(
             "noVNC client files not found in this image", status_code=503)
     html = index.read_text(encoding="utf-8")
-    # Point the client's default WebSocket path at our relay route.
-    # (If this string ever drifts in a future noVNC release, the
-    # /websockify alias route below still matches the old default.)
+    # Point the lite client's default WebSocket path at our relay
+    # route. (If this string ever drifts in a future noVNC release,
+    # the /websockify alias route below still matches the old default.)
     html = html.replace(
         "readQueryVariable('path', 'websockify')",
         "readQueryVariable('path', 'vnc/websockify')",
     )
-    response = HTMLResponse(html)
-    response.set_cookie(VNC_COOKIE, TOKEN, path="/", httponly=True,
-                        samesite="lax")
-    return response
+    return _set_gate_cookie(HTMLResponse(html))
 
 
 @mcp.custom_route("/vnc/{path:path}", methods=["GET"], include_in_schema=False)
@@ -422,8 +447,9 @@ def build_app():
     app = mcp.http_app(path="/mcp", transport="streamable-http")
     app.router.routes.append(
         WebSocketRoute("/vnc/websockify", vnc_websockify))
-    # Alias matching noVNC's built-in default path, in case the index
-    # page's path patch above ever stops applying.
+    # Alias matching noVNC's built-in default path, in case the lite
+    # page's path patch above (or a missing ?path= on the full client)
+    # ever leaves a client asking for plain /websockify.
     app.router.routes.append(
         WebSocketRoute("/websockify", vnc_websockify))
     return app
