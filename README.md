@@ -103,8 +103,15 @@ Security notes:
 - x11vnc itself runs **passwordless but binds localhost only**
   (`-localhost`); the token-gated relay in `server.py` is the single
   entry point. websockify is not used — the relay is an ASGI WebSocket
-  endpoint bridging to `127.0.0.1:5900`, so no second public port is
+  endpoint bridging to `127.0.0.1:5901`, so no second public port is
   needed (Altare Docker Apps expose exactly one).
+- Our VNC stack uses its **own display `:100` and port `5901`**, on
+  purpose: Altare's app wrapper already runs an Xvfb on `:99` and a
+  password-protected x11vnc on `5900`, and colliding with those left
+  the relay connected but byte-less. `browser_login_start()` verifies
+  each step (stale-process sweep → X socket → TCP accept → RFB
+  greeting) and fails loudly, naming the step, instead of reporting a
+  login mode that cannot carry bytes.
 - Login mode is **temporary and user-driven**: it exists only between
   `browser_login_start()` and `browser_login_done()`. Don't leave it
   running unattended.

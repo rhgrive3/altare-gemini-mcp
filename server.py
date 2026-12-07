@@ -262,8 +262,10 @@ async def gemini_screenshot(chat_id: str) -> dict:
 # because x11vnc itself runs passwordless (it binds localhost only and
 # is reachable from outside solely through the WebSocket relay below).
 # websockify is deliberately NOT used: the relay is a small ASGI
-# WebSocket endpoint bridging to 127.0.0.1:5900, so no second public
-# port is needed (Altare Docker Apps expose exactly one).
+# WebSocket endpoint bridging to 127.0.0.1:5901 (the driver's own
+# x11vnc — the platform's x11vnc on 5900 is password-protected and not
+# ours to use), so no second public port is needed (Altare Docker
+# Apps expose exactly one).
 # ---------------------------------------------------------------------------
 
 def _token_ok(request: Request) -> bool:
@@ -320,12 +322,38 @@ async def vnc_static(request: Request) -> FileResponse | PlainTextResponse:
     return FileResponse(target)
 
 
+def _relay_log(message: str) -> None:
+    # print (not logging) so the line lands in the app's stdout log —
+    # that is where the Altare console shows server output.
+    print(f"[vnc-relay] {message}", flush=True)
+
+
 async def vnc_websockify(websocket: WebSocket) -> None:
-    """Relay one WebSocket to x11vnc on 127.0.0.1:5900 (RFB bytes both
-    ways). Token-gated like the HTTP routes; a bad gate closes with
-    4401 before any byte reaches the VNC server."""
+    """Relay one WebSocket to our x11vnc on 127.0.0.1:5901 (RFB bytes
+    both ways). Token-gated like the HTTP routes; a bad gate closes
+    with 4401 before any byte reaches the VNC server.
+
+    The VNC server is connected — and its RFB greeting read — BEFORE
+    the WebSocket is accepted: if either fails, the socket closes
+    with 4502 immediately instead of leaving the noVNC client hanging
+    on "Connecting" over an open-but-silent socket (the failure mode
+    of the old :99/5900 platform collision)."""
+    client = (f"{websocket.client.host}:{websocket.client.port}"
+              if websocket.client else "unknown")
     if not _token_ok(websocket):
+        _relay_log(f"rejected (bad token) client={client}")
         await websocket.close(code=4401)
+        return
+    try:
+        reader, writer = await asyncio.open_connection(VNC_HOST, VNC_PORT)
+        greeting = await asyncio.wait_for(reader.readexactly(12),
+                                            timeout=5)
+        if not greeting.startswith(b"RFB "):
+            raise ValueError(f"unexpected greeting {greeting!r}")
+    except Exception as exc:  # noqa: BLE001 - any failure: fail fast
+        _relay_log(f"VNC unreachable at {VNC_HOST}:{VNC_PORT} "
+                   f"client={client}: {exc!r}")
+        await websocket.close(code=4502)  # VNC server not (really) running
         return
     # noVNC offers the "binary" subprotocol; browsers require the
     # server to select one of the offered subprotocols.
@@ -334,11 +362,11 @@ async def vnc_websockify(websocket: WebSocket) -> None:
     subprotocol = ("binary" if "binary" in offered_list
                    else offered_list[0] if offered_list else None)
     await websocket.accept(subprotocol=subprotocol)
-    try:
-        reader, writer = await asyncio.open_connection(VNC_HOST, VNC_PORT)
-    except OSError:
-        await websocket.close(code=4502)  # VNC server not running
-        return
+    _relay_log(f"connected client={client} -> {VNC_HOST}:{VNC_PORT} "
+               f"greeting={greeting!r}")
+    # The greeting was consumed pre-accept; it belongs to the client.
+    await websocket.send_bytes(greeting)
+    counters = {"up": 0, "down": len(greeting)}
 
     async def ws_to_tcp() -> None:
         try:
@@ -350,6 +378,7 @@ async def vnc_websockify(websocket: WebSocket) -> None:
                 if data is None and message.get("text") is not None:
                     data = message["text"].encode()
                 if data:
+                    counters["up"] += len(data)
                     writer.write(data)
                     await writer.drain()
         except Exception:  # noqa: BLE001 - any failure ends the relay
@@ -366,6 +395,7 @@ async def vnc_websockify(websocket: WebSocket) -> None:
                 data = await reader.read(65536)
                 if not data:
                     break
+                counters["down"] += len(data)
                 await websocket.send_bytes(data)
         except Exception:  # noqa: BLE001
             pass
@@ -382,6 +412,8 @@ async def vnc_websockify(websocket: WebSocket) -> None:
     finally:
         for task in tasks:
             task.cancel()
+        _relay_log(f"disconnected client={client} "
+                   f"up={counters['up']}B down={counters['down']}B")
 
 
 def build_app():

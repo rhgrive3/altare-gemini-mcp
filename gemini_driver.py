@@ -166,8 +166,14 @@ class GeminiDriver:
     # X display / VNC endpoint used by the noVNC login handover.
     # x11vnc binds localhost only; the outside world reaches it solely
     # through the token-gated WebSocket relay in server.py.
-    VNC_DISPLAY = ":99"
-    VNC_PORT = 5900
+    # Display :100 / port 5901 are DEDICATED to us: Altare's own app
+    # wrapper (./.altare/startup, outside this image) already runs an
+    # Xvfb on :99 and a password-protected x11vnc on 5900 at container
+    # boot, and sharing those numbers killed the handover (the :99 X
+    # server died, the relay connected but no RFB bytes ever flowed).
+    # Never use :99/5900 here, and never kill them either.
+    VNC_DISPLAY = ":100"
+    VNC_PORT = 5901
     VNC_WIDTH = 1280
     VNC_HEIGHT = 900
 
@@ -242,16 +248,96 @@ class GeminiDriver:
     #   login_done()  -> headed browser and VNC stack stop, the normal
     #     headless browser relaunches on the same (now logged-in) profile.
 
+    # -- our-process hygiene -------------------------------------------------
+    #
+    # Our Xvfb/x11vnc are identified by their unique arguments (display
+    # :100 / RFB port 5901) so cleanup can never touch the platform's
+    # :99/5900 stack. Matching by /proc cmdline also finds orphans left
+    # behind if this server process was restarted inside the container.
+
+    @classmethod
+    def _our_vnc_pids(cls) -> list[int]:
+        pids: list[int] = []
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            return pids
+        display_num = cls.VNC_DISPLAY.lstrip(":")
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            if pid == os.getpid():
+                continue
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                    argv = [a.decode("utf-8", "replace")
+                            for a in fh.read().split(b"\0") if a]
+            except OSError:
+                continue
+            if not argv:
+                continue
+            prog = os.path.basename(argv[0])
+            if prog == "Xvfb" and f":{display_num}" in argv[1:]:
+                pids.append(pid)
+            elif prog == "x11vnc" and str(cls.VNC_PORT) in argv[1:]:
+                pids.append(pid)
+        return pids
+
+    async def _kill_our_vnc_processes(self) -> None:
+        """SIGTERM (then SIGKILL) every Xvfb :100 / x11vnc :5901 process
+        — ours only, including orphans from a previous server run."""
+        import signal as _signal
+
+        pids = self._our_vnc_pids()
+        for pid in pids:
+            try:
+                os.kill(pid, _signal.SIGTERM)
+            except OSError:
+                pass
+        for _ in range(25):
+            if not self._our_vnc_pids():
+                break
+            await asyncio.sleep(0.2)
+        for pid in self._our_vnc_pids():
+            try:
+                os.kill(pid, _signal.SIGKILL)
+            except OSError:
+                pass
+        # A dead Xvfb can leave its socket/lock behind; a stale lock
+        # makes the next Xvfb refuse to start. They are ours (:100).
+        display_num = self.VNC_DISPLAY.lstrip(":")
+        for path in (f"/tmp/.X11-unix/X{display_num}",
+                     f"/tmp/.X{display_num}-lock"):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _step_error(step: str, detail: str) -> RuntimeError:
+        return RuntimeError(
+            f"login_start failed at step {step!r}: {detail}")
+
     async def _start_vnc_stack(self) -> None:
+        """Start Xvfb :100 + x11vnc :5901, verifying each step and
+        failing loudly (naming the step) instead of reporting a login
+        mode whose VNC stream carries no bytes."""
         xvfb = shutil.which("Xvfb")
         x11vnc = shutil.which("x11vnc")
         if not xvfb or not x11vnc:
-            raise RuntimeError(
+            raise self._step_error(
+                "binaries",
                 "Xvfb/x11vnc not found in this image — the login "
                 "handover needs the xvfb and x11vnc packages installed "
-                "(see Dockerfile)."
-            )
-        if self._xvfb_proc is None or self._xvfb_proc.returncode is not None:
+                "(see Dockerfile).")
+        try:
+            # (a) No stale processes of ours may hold :100/5901.
+            await self._kill_our_vnc_processes()
+            self._xvfb_proc = None
+            self._x11vnc_proc = None
+
+            # (b) Xvfb on our dedicated display; wait for its socket.
             self._xvfb_proc = await asyncio.create_subprocess_exec(
                 xvfb, self.VNC_DISPLAY,
                 "-screen", "0",
@@ -260,16 +346,23 @@ class GeminiDriver:
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            socket_path = f"/tmp/.X11-unix/X{self.VNC_DISPLAY[1:]}"
+            socket_path = (f"/tmp/.X11-unix/X"
+                           f"{self.VNC_DISPLAY.lstrip(':')}")
             for _ in range(50):
                 if os.path.exists(socket_path):
                     break
                 if self._xvfb_proc.returncode is not None:
-                    raise RuntimeError("Xvfb exited during startup")
+                    raise self._step_error(
+                        "xvfb",
+                        f"Xvfb {self.VNC_DISPLAY} exited during startup "
+                        f"(rc={self._xvfb_proc.returncode})")
                 await asyncio.sleep(0.2)
             else:
-                raise RuntimeError("Xvfb display socket did not appear")
-        if self._x11vnc_proc is None or self._x11vnc_proc.returncode is not None:
+                raise self._step_error(
+                    "xvfb",
+                    f"X socket {socket_path} did not appear")
+
+            # (c) x11vnc on our dedicated port; wait until TCP accepts.
             self._x11vnc_proc = await asyncio.create_subprocess_exec(
                 x11vnc,
                 "-display", self.VNC_DISPLAY,
@@ -286,13 +379,45 @@ class GeminiDriver:
                         "127.0.0.1", self.VNC_PORT)
                 except OSError:
                     if self._x11vnc_proc.returncode is not None:
-                        raise RuntimeError("x11vnc exited during startup")
+                        raise self._step_error(
+                            "x11vnc-listen",
+                            f"x11vnc exited during startup "
+                            f"(rc={self._x11vnc_proc.returncode})")
                     await asyncio.sleep(0.2)
                     continue
                 writer.close()
                 break
             else:
-                raise RuntimeError("x11vnc did not start listening")
+                raise self._step_error(
+                    "x11vnc-listen",
+                    f"nothing accepted TCP on 127.0.0.1:{self.VNC_PORT}")
+
+            # (d) The listener must actually speak RFB: read the
+            # greeting on a fresh connection. (A bare TCP accept proves
+            # nothing — that is exactly how the :99 collision failed
+            # silently, with an open socket and zero bytes.)
+            try:
+                reader, writer = await asyncio.open_connection(
+                    "127.0.0.1", self.VNC_PORT)
+                try:
+                    greeting = await asyncio.wait_for(
+                        reader.readexactly(12), timeout=5)
+                finally:
+                    writer.close()
+            except Exception as exc:  # noqa: BLE001 - reported as the step
+                raise self._step_error(
+                    "x11vnc-greeting",
+                    f"could not read the RFB greeting from "
+                    f"127.0.0.1:{self.VNC_PORT}: {exc!r}") from exc
+            if not greeting.startswith(b"RFB "):
+                raise self._step_error(
+                    "x11vnc-greeting",
+                    f"unexpected greeting from 127.0.0.1:{self.VNC_PORT}: "
+                    f"{greeting!r} (expected b'RFB ...')")
+        except Exception:
+            # Leave nothing half-started behind on failure.
+            await self._stop_vnc_stack()
+            raise
 
     async def _stop_vnc_stack(self) -> None:
         for proc in (self._x11vnc_proc, self._xvfb_proc):
@@ -304,6 +429,9 @@ class GeminiDriver:
                     proc.kill()
         self._x11vnc_proc = None
         self._xvfb_proc = None
+        # Orphans from a previous server process share our unique
+        # args; sweep them too. :99/5900 (the platform's) never match.
+        await self._kill_our_vnc_processes()
 
     async def login_start(self) -> dict:
         """Enter login-handover mode: headed Chromium under Xvfb/x11vnc
@@ -327,6 +455,9 @@ class GeminiDriver:
                 raise
             return {
                 "status": "login_mode",
+                "vnc_ready": True,
+                "vnc_display": self.VNC_DISPLAY,
+                "vnc_port": self.VNC_PORT,
                 "vnc_path": "/vnc/",
                 "url": page.url,
                 "note": "Headed Chromium is open on the Gemini app. "
