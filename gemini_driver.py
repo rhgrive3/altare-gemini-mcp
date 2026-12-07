@@ -211,6 +211,16 @@ class GeminiDriver:
     def __init__(self, profile_dir: str, headless: bool = True) -> None:
         self.profile_dir = profile_dir
         self.headless = headless  # base mode (env HEADLESS)
+        # Device scale factor for the HEADED (login handover) launch
+        # only: the VNC view is a full desktop browser squeezed onto a
+        # tablet screen, so at DSF 1.0 every UI element is too small
+        # to use comfortably. At 1.25 the page's CSS viewport on the
+        # 1280x844 display is 1024x675 — close to the layout Gemini
+        # itself uses natively on the user's iPad (CSS viewport
+        # ~1133 px wide, comfortably large UI).
+        # Tunable via env LOGIN_DSF without a rebuild; headless
+        # launches never get the flag.
+        self._login_dsf = os.environ.get("LOGIN_DSF", "1.25")
         self._pw: Playwright | None = None
         self._ctx: BrowserContext | None = None
         self._chats: dict[str, ChatSession] = {}
@@ -262,6 +272,10 @@ class GeminiDriver:
                 f"--window-size={self.VNC_WIDTH},{self.VNC_HEIGHT}",
                 "--window-position=0,0",
                 "--start-maximized",
+                # Bigger UI in the VNC view (see __init__): the user
+                # drives this window on a tablet, where a 100%-zoom
+                # desktop browser is too small to read or tap.
+                f"--force-device-scale-factor={self._login_dsf}",
             ]
             viewport = {"width": self.VNC_WIDTH,
                         "height": self.VNC_HEIGHT}
@@ -514,16 +528,32 @@ class GeminiDriver:
         display, correct it once via CDP (Browser.setWindowBounds to
         exactly the display rect) and re-measure. Returns the final
         measured values either way, plus "corrected": whether the CDP
-        correction was applied. Never raises."""
+        correction was applied. Never raises.
+
+        Units: window.outerWidth/outerHeight and screen.width/height
+        are both in DIPs (CSS pixels). Under the login DSF they are
+        the physical size divided by the factor (1024x675 at 1.25), so
+        "exceeds the display" compares outer against screen — NOT
+        against the physical VNC_WIDTH/VNC_HEIGHT constants. The CDP
+        correction, however, takes window bounds in PHYSICAL display
+        pixels, so it still uses those constants verbatim.
+        """
         size = await self._measure_window_size(page)
         corrected = False
-        if (size.get("outer_width", 0) > self.VNC_WIDTH
-                or size.get("outer_height", 0) > self.VNC_HEIGHT):
+        outer_w = size.get("outer_width") or 0
+        outer_h = size.get("outer_height") or 0
+        screen_w = size.get("screen_width") or 0
+        screen_h = size.get("screen_height") or 0
+        exceeds = ((screen_w > 0 and outer_w > screen_w)
+                   or (screen_h > 0 and outer_h > screen_h))
+        if exceeds:
             try:
                 assert self._ctx is not None
                 session = await self._ctx.new_cdp_session(page)
                 try:
                     info = await session.send("Browser.getWindowForTarget")
+                    # Bounds are physical display pixels (see the
+                    # docstring's units note): the full Xvnc geometry.
                     await session.send(
                         "Browser.setWindowBounds",
                         {"windowId": info["windowId"],
@@ -560,6 +590,10 @@ class GeminiDriver:
                 await self.close()
                 await self._stop_vnc_stack()
                 raise
+            try:
+                dsf: float | str = float(self._login_dsf)
+            except ValueError:
+                dsf = self._login_dsf
             return {
                 "status": "login_mode",
                 "vnc_ready": True,
@@ -567,6 +601,7 @@ class GeminiDriver:
                 "vnc_port": self.VNC_PORT,
                 "vnc_log": self.VNC_LOG_PATH,
                 "vnc_path": "/vnc/",
+                "dsf": dsf,
                 "window_size": window_size,
                 "url": page.url,
                 "note": "Headed Chromium is open on the Gemini app. "
