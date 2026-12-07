@@ -145,6 +145,18 @@ _PAGE_INFO_JS = """() => {
 }"""
 
 
+# JS used by _measure_window_size(): the headed window's REAL size as
+# the page sees it. window.outerWidth/outerHeight describe the whole
+# browser window on the X display (what the VNC view shows), unlike a
+# Playwright screenshot, which captures only the emulated viewport.
+_WINDOW_SIZE_JS = """() => ({
+  outer_width: window.outerWidth,
+  outer_height: window.outerHeight,
+  screen_width: window.screen.width,
+  screen_height: window.screen.height,
+})"""
+
+
 class LoginRequired(RuntimeError):
     """Raised when the persistent profile is not logged in to Google."""
 
@@ -181,8 +193,16 @@ class GeminiDriver:
     # here, so it is not used at all anymore.
     VNC_DISPLAY = ":100"
     VNC_PORT = 5901
+    # Display geometry for the handover. 1280x844 matches the iPad
+    # landscape aspect (~1.52) the user views noVNC on, so the remote
+    # desktop letterboxes far less than 1280x900 did.
     VNC_WIDTH = 1280
-    VNC_HEIGHT = 900
+    VNC_HEIGHT = 844
+    # Page viewport of the normal headless browser. Deliberately NOT
+    # derived from the VNC geometry: headless launches are unchanged
+    # by the handover sizing below.
+    BASE_VIEWPORT_WIDTH = 1280
+    BASE_VIEWPORT_HEIGHT = 900
     # Xvnc's stdout/stderr land here; the tail is quoted in
     # login_start's step errors so a failed start is diagnosable from
     # the tool result alone.
@@ -213,21 +233,43 @@ class GeminiDriver:
         os.makedirs(self.profile_dir, exist_ok=True)
         self._pw = await async_playwright().start()
         launch_kwargs: dict = {}
-        if not headless:
+        args = [
+            "--no-sandbox",  # containers on Altare run without userns
+            "--disable-dev-shm-usage",  # /dev/shm is tiny in containers
+            "--disable-gpu",
+        ]
+        if headless:
+            viewport = {"width": self.BASE_VIEWPORT_WIDTH,
+                        "height": self.BASE_VIEWPORT_HEIGHT}
+        else:
             # Headed Chromium needs the Xvnc display started by
             # login_start(); pass it explicitly so it does not depend
             # on this process's inherited environment.
             launch_kwargs["env"] = {
                 **os.environ, "DISPLAY": self.VNC_DISPLAY}
+            # Pin the real browser window to the display rect. The
+            # persistent profile restores whatever window bounds it
+            # last had, and an oversized restored window spills past
+            # the framebuffer edges in the VNC view — the page's
+            # centered content looks shifted and top-right UI (e.g.
+            # Chromium's "Restore pages" bubble) is clipped
+            # off-screen. Playwright screenshots cannot show this:
+            # they capture the emulated viewport, not the X window.
+            # login_start() additionally verifies the live window
+            # size and corrects it via CDP if it still exceeds the
+            # display (see _verify_window_size).
+            args += [
+                f"--window-size={self.VNC_WIDTH},{self.VNC_HEIGHT}",
+                "--window-position=0,0",
+                "--start-maximized",
+            ]
+            viewport = {"width": self.VNC_WIDTH,
+                        "height": self.VNC_HEIGHT}
         self._ctx = await self._pw.chromium.launch_persistent_context(
             self.profile_dir,
             headless=headless,
-            args=[
-                "--no-sandbox",  # containers on Altare run without userns
-                "--disable-dev-shm-usage",  # /dev/shm is tiny in containers
-                "--disable-gpu",
-            ],
-            viewport={"width": self.VNC_WIDTH, "height": self.VNC_HEIGHT},
+            args=args,
+            viewport=viewport,
             **launch_kwargs,
         )
 
@@ -457,6 +499,46 @@ class GeminiDriver:
         # args; sweep them too. :99/5900 (the platform's) never match.
         await self._kill_our_vnc_processes()
 
+    async def _measure_window_size(self, page: Page) -> dict:
+        """The headed window's real size per the page itself
+        (outerWidth/outerHeight + screen size); {} if it cannot be
+        measured. Never raises — a failed measurement must not break
+        the login handover it merely reports on."""
+        try:
+            return await page.evaluate(_WINDOW_SIZE_JS)
+        except Exception:  # noqa: BLE001 - report, don't fail
+            return {}
+
+    async def _verify_window_size(self, page: Page) -> dict:
+        """Measure the headed window and, if it exceeds the Xvnc
+        display, correct it once via CDP (Browser.setWindowBounds to
+        exactly the display rect) and re-measure. Returns the final
+        measured values either way, plus "corrected": whether the CDP
+        correction was applied. Never raises."""
+        size = await self._measure_window_size(page)
+        corrected = False
+        if (size.get("outer_width", 0) > self.VNC_WIDTH
+                or size.get("outer_height", 0) > self.VNC_HEIGHT):
+            try:
+                assert self._ctx is not None
+                session = await self._ctx.new_cdp_session(page)
+                try:
+                    info = await session.send("Browser.getWindowForTarget")
+                    await session.send(
+                        "Browser.setWindowBounds",
+                        {"windowId": info["windowId"],
+                         "bounds": {"left": 0, "top": 0,
+                                    "width": self.VNC_WIDTH,
+                                    "height": self.VNC_HEIGHT,
+                                    "windowState": "normal"}})
+                    corrected = True
+                finally:
+                    await session.detach()
+            except Exception:  # noqa: BLE001 - report final size anyway
+                pass
+            size = await self._measure_window_size(page)
+        return {**size, "corrected": corrected}
+
     async def login_start(self) -> dict:
         """Enter login-handover mode: headed Chromium under Xvnc on
         the same persistent profile, opened on the Gemini app. The
@@ -472,6 +554,7 @@ class GeminiDriver:
                 page = await self._any_page()
                 await page.goto(GEMINI_APP, wait_until="domcontentloaded",
                                 timeout=60_000)
+                window_size = await self._verify_window_size(page)
             except Exception:
                 self._login_mode = False
                 await self.close()
@@ -484,6 +567,7 @@ class GeminiDriver:
                 "vnc_port": self.VNC_PORT,
                 "vnc_log": self.VNC_LOG_PATH,
                 "vnc_path": "/vnc/",
+                "window_size": window_size,
                 "url": page.url,
                 "note": "Headed Chromium is open on the Gemini app. "
                         "Connect to /vnc/ with the MCP token, log in to "
