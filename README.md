@@ -42,6 +42,7 @@ MCP client ──HTTPS──▶ Altare Docker App  https://<app>.go.altare.globa
 | --- | --- |
 | `server.py` | FastMCP server, bearer auth, tool definitions, token-gated noVNC HTTP/WebSocket layer |
 | `gemini_driver.py` | Playwright automation of gemini.google.com; all selectors centralised at the top, with calibration status noted per selector; Xvnc (TigerVNC) login-mode management |
+| `jobs_ledger.py` | On-disk jobs ledger (`/data/jobs.json`): per-account send/state history with atomic-ish writes and corruption tolerance |
 | `Dockerfile` | Playwright Python base image + TigerVNC Xvnc; copies the vendored noVNC client from `novnc/` |
 | `research.md` | Altare / FastMCP / ChatGPT-connector research with sources |
 
@@ -54,14 +55,19 @@ Every tool below takes an optional `account` label (default
 `gemini_send_prompt(chat_id|"new", text, task_mode, model="Neon", account)`,
 `gemini_get_state(chat_id, account)`, `gemini_new_chat(account)`,
 `gemini_list_chats(account)`, `gemini_switch_chat(chat_id, account)`,
-`gemini_upload_file(chat_id, path, account)`,
-`gemini_download_latest(chat_id, account)` *(stub — lists links only)*,
+`gemini_upload_file(chat_id, path?, content_base64?, filename?, account)`,
+`gemini_download_latest(chat_id, account)`,
 `gemini_screenshot(chat_id, account)`, `gemini_stop(chat_id, account)`,
 `browser_status()`, `accounts_overview()`, `browser_recover(account)`,
 `browser_screenshot(account)`, `browser_page_info(account)`,
 `browser_probe(selector|text, chat_id, account)`,
-`browser_login_start(account)`, `browser_login_done(account)`
-(17 tools).
+`browser_login_start(account)`, `browser_login_done(account)`,
+`gemini_get_jobs(account?)`, `gemini_get_history(account, chat_id)`,
+`gemini_health(account)`, `gemini_retry(account, chat_id?)`,
+`gemini_get_models(account)`, `gemini_get_limits(account)`,
+`gemini_batch_send(items)`, `gemini_wait_any(targets, timeout_seconds)`,
+`gemini_batch_get_state(targets)`, `gemini_get_agents(account, chat_id)`
+(27 tools).
 
 `browser_status()` keeps its historical shape — the top-level fields
 describe the **default** account — and adds an `accounts` map with a
@@ -73,6 +79,66 @@ finished generating (replies waiting). It is read-only: accounts
 whose browser is down are reported from disk state only, and no
 browser is launched to build it.
 
+### Jobs ledger, health, retry
+
+Every `gemini_send_prompt` (and every batch item) is recorded in a
+jobs ledger at `JOBS_FILE` (default `/data/jobs.json`, inside the
+data folder so it survives redeploys): `{account, chat_id, prompt
+(truncated to 500 chars), task_mode, model, state, latest_reply
+(truncated to 2000), created_at, updated_at, events}`; `get_state`
+observations update it too. Writes are temp-file + rename and a
+corrupt file degrades to an empty ledger, never a crash.
+`gemini_get_jobs(account?)` lists jobs from disk (works with all
+browsers down); `gemini_get_history(account, chat_id)` returns one
+chat's record. `gemini_health(account)` classifies a live account
+without launching anything: `ok / logged_out / browser_down /
+crashed / generating / usage_limit / unknown` (usage-limit banners
+are matched from the page's own text, EN + JP).
+`gemini_retry(account, chat_id?)` re-sends the last failed send
+for a chat — but first checks the chat's visible user messages:
+if the prompt already appears there, it does NOT resend
+(double-send prevention) and returns the current state instead.
+Caveat: the ledger truncates prompts at 500 chars, so a retried
+prompt longer than that is resent in its recorded (truncated)
+form, flagged via `prompt_may_be_truncated`.
+
+### File transfer
+
+`gemini_upload_file` accepts either a server-side `path` under
+`UPLOAD_DIR` or inline `content_base64` + `filename` — the content
+is decoded (strict base64), size-capped at **10 MiB**, and written
+into `UPLOAD_DIR` under its basename only (path traversal is
+jailed) before being attached to the chat.
+`gemini_download_latest` clicks the latest reply's download
+control, saves the file into `UPLOAD_DIR`, and returns it inline
+as base64 up to **5 MiB**; larger files return metadata + the
+saved path with `content_base64: null`.
+
+### Models, limits, batch, agents
+
+`gemini_get_models(account)` opens the model picker and returns
+the visible labels, which one is selected, and whether the Task
+toggle is present/selected on the new-chat view.
+`gemini_get_limits(account)` returns the usage-limit / reset-time
+lines the UI itself displays (fields are `null` when the UI shows
+nothing — numbers are never invented).
+`gemini_batch_send(items)` sends many prompts in one call: results
+in request order, failures isolated per item, caps of 25 items
+per call and 3 concurrent sends (each account browser costs
+~0.5–1 GiB of the 4 GiB container; same-account sends serialise on
+that account's driver). `gemini_wait_any(targets,
+timeout_seconds)` polls every ~5 s and returns the moment one
+target finishes (server-side cap 600 s, clamping reported);
+`gemini_batch_get_state(targets)` is the one-call snapshot.
+`gemini_get_agents(account, chat_id)` reports the agent/step
+entries the Task-mode UI itself displays (label + displayed
+status + the raw texts they came from) — UI-visible information
+only; when nothing agent-like is shown it returns an empty list
+with a note rather than inventing counts. Its scrape patterns
+(`AGENT_CONTAINER_SELECTORS` + status keywords in
+`gemini_driver.py`) are first-cut and meant to be tightened from
+the `raw_texts` of a live running Task chat.
+
 ## Environment variables
 
 | Var | Required | Default | Meaning |
@@ -80,7 +146,8 @@ browser is launched to build it.
 | `MCP_TOKEN` | yes | — | Bearer token for the MCP endpoint. Generate a long random value; set it in the Altare console (stored encrypted). |
 | `PROFILE_DIR` | no | `/data/profile` | Legacy single-account profile. It is adopted in place as the **default** account's profile (never copied), so the existing login is preserved. **Must be inside the data folder.** |
 | `ACCOUNTS_DIR` | no | `/data/profiles` | Base dir for per-account profiles: account `<label>` lives at `ACCOUNTS_DIR/<label>` (the default account uses it only once `ACCOUNTS_DIR/default` exists — until then it resolves to `PROFILE_DIR`). **Must be inside the data folder.** |
-| `UPLOAD_DIR` | no | `/data/files` | Only files under here can be attached via `gemini_upload_file`. |
+| `UPLOAD_DIR` | no | `/data/files` | Only files under here can be attached via `gemini_upload_file`; content uploads are written here and downloads land here too. |
+| `JOBS_FILE` | no | `/data/jobs.json` | Jobs ledger path (send/state history per account+chat). **Must be inside the data folder** to survive redeploys. |
 | `PORT` | no | `8000` | Listen port (Altare injects its own for Docker Apps). |
 | `HEADLESS` | no | `1` | `0` = headed mode for the login handover (with noVNC, below). |
 | `BROWSER_CHANNEL` | no | `chrome` | Browser binary: real Google Chrome (installed in the image) — Google sign-in blocks Playwright's bundled Chromium. `chromium` = bundled Chromium fallback. One profile must never mix the two. |
@@ -110,7 +177,16 @@ handover before starting another.
 1. Call the MCP tool `browser_login_start(account)`. That account's
    headless browser stops (releasing its profile lock), Xvnc
    (TigerVNC) starts, and Chromium relaunches **headed** on that
-   account's persistent profile, open on the Gemini app.
+   account's persistent profile, open on the Gemini app. Before
+   launching, login_start sweeps leftovers of dead login attempts —
+   zombie Chromes using *this account's* profile (matched by exact
+   `--user-data-dir`) and the profile's stale `Singleton*` locks
+   (removed only when no live Chrome uses the profile) — and a
+   failed/timed-out launch is swept and retried once
+   (`launch_attempts` in the result). Other accounts' running
+   browsers are never touched; their count is reported as
+   `other_browsers_up` (with a contention warning), since several
+   browsers in a 4 GiB container can starve a headed launch.
 2. Open `https://<app>.go.altare.global/vnc/?token=<MCP_TOKEN>&path=vnc/websockify&autoconnect=true`
    in any browser. `/vnc/` serves the full noVNC client (toolbar,
    extra keys, on-screen keyboard — the minimal lite client remains at
