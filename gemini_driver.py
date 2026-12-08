@@ -49,7 +49,9 @@ GEMINI_APP = GEMINI_BASE + "/app"
 # Selectors. Most are UNVERIFIED against the live DOM; the sign-in
 # affordances and the Chat/Task toggle were CALIBRATED against the live
 # logged-out DOM on 2026-12-08 (see their comments) and still need
-# post-login confirmation.
+# post-login confirmation. The model picker's selection label
+# (picker-primary-text) was CALIBRATED against the live signed-in DOM
+# on 2026-12-08.
 # ---------------------------------------------------------------------------
 
 # The prompt input is a contenteditable rich-textarea in the Gemini app.
@@ -61,9 +63,19 @@ SEL_SEND_BUTTON = ('button[aria-label*="Send"], button[aria-label*="送信"], '
                    'button.send-button')
 # Stop button shown while a response is generating. UNVERIFIED
 SEL_STOP_BUTTON = 'button[aria-label*="Stop"], button[aria-label*="停止"]'
-# Model picker (opens the model menu; "Neon" is a model codename used by
-# the user's workflow — the label shown in the picker must be confirmed on
-# the live page). UNVERIFIED
+# Model picker. CALIBRATED 2026-12-08 against the live signed-in
+# UI: the picker's CLOSED button already displays the selected
+# model in a <span class="picker-primary-text"> (probed live:
+# <span class="gds-body-m picker-primary-text ng-star-inserted">
+# Neon</span>), so the selection is read from that span
+# (SEL_MODEL_PICKER_TEXT + _MODEL_PICKER_TEXT_JS) without opening
+# anything, and the menu is opened by clicking the span's
+# clickable ancestor (tagged data-gemini-model-picker,
+# SEL_MODEL_PICKER_TAGGED). The aria-label selector below never
+# matched the live UI; it remains only as a fallback for opening
+# the menu.
+SEL_MODEL_PICKER_TEXT = '.picker-primary-text'
+SEL_MODEL_PICKER_TAGGED = '[data-gemini-model-picker]'
 SEL_MODEL_PICKER = 'button[aria-label*="model"], [data-test-id="bard-mode-menu-button"]'
 # "New chat" entry in the side navigation. UNVERIFIED
 SEL_NEW_CHAT = 'a[aria-label*="New chat"], button[aria-label*="New chat"]'
@@ -739,6 +751,83 @@ _MODELS_JS = """() => {
     }
   }
   return items;
+}"""
+
+
+# JS used by _read_selected_model_text() / _click_model_picker():
+# facts about every VISIBLE .picker-primary-text element. The
+# closed model-picker button renders the selected model's name in
+# such a span (CALIBRATED live 2026-12-08: <span class="gds-body-m
+# picker-primary-text ng-star-inserted">Neon</span>), so the
+# selection can be read without opening the menu. The facts are
+# raw ({text, clickable, top} in DOM order, where clickable means
+# a button / [role="button"] ancestor exists); WHICH span is the
+# picker label is decided in Python (_choose_picker_candidate) so
+# the preference is unit-testable without a browser.
+_MODEL_PICKER_TEXT_JS = """() => {
+  const isVisible = (el) => {
+    const r = el.getBoundingClientRect();
+    if (!r || r.width === 0 || r.height === 0) return false;
+    const s = window.getComputedStyle(el);
+    return s.display !== 'none' && s.visibility !== 'hidden';
+  };
+  const hasClickableAncestor = (el) => {
+    let node = el;
+    for (let i = 0; i < 8 && node; i++) {
+      if (node.tagName === 'BUTTON' ||
+          node.getAttribute('role') === 'button') return true;
+      node = node.parentElement;
+    }
+    return false;
+  };
+  const facts = [];
+  for (const el of document.querySelectorAll(
+      '.picker-primary-text')) {
+    if (!isVisible(el)) continue;
+    const text = ((el.innerText || '') + '').trim()
+      .replace(/\\s+/g, ' ');
+    if (!text) continue;
+    facts.push({text, clickable: hasClickableAncestor(el),
+                top: el.getBoundingClientRect().top});
+  }
+  return facts;
+}"""
+
+
+# JS used by _click_model_picker(): tag the clickable ancestor
+# (button / [role="button"]) of the index-th visible
+# .picker-primary-text span — the same enumeration
+# _MODEL_PICKER_TEXT_JS reports — with data-gemini-model-picker
+# so Playwright can click it. Tags the span itself when no
+# clickable ancestor exists. Returns whether anything was tagged.
+_MODEL_PICKER_TAG_JS = """(index) => {
+  const isVisible = (el) => {
+    const r = el.getBoundingClientRect();
+    if (!r || r.width === 0 || r.height === 0) return false;
+    const s = window.getComputedStyle(el);
+    return s.display !== 'none' && s.visibility !== 'hidden';
+  };
+  const spans = Array.from(document.querySelectorAll(
+      '.picker-primary-text'))
+    .filter(el => isVisible(el) &&
+            (((el.innerText || '') + '').trim() !== ''));
+  const span = spans[index];
+  if (!span) return false;
+  let target = span;
+  let node = span;
+  for (let i = 0; i < 8 && node; i++) {
+    if (node.tagName === 'BUTTON' ||
+        node.getAttribute('role') === 'button') {
+      target = node;
+      break;
+    }
+    node = node.parentElement;
+  }
+  for (const el of document.querySelectorAll(
+      '[data-gemini-model-picker]'))
+    el.removeAttribute('data-gemini-model-picker');
+  target.setAttribute('data-gemini-model-picker', '1');
+  return true;
 }"""
 
 
@@ -1809,36 +1898,37 @@ class GeminiDriver:
     # -- models + limits ---------------------------------------------------
 
     async def get_models(self) -> dict:
-        """Open the model picker on the new-chat view and read what
-        it actually offers: the visible model labels, which one is
-        selected, and whether the Chat/Task toggle is present there
-        (and its current selection). Launches the browser and
-        navigates to the app page — this is an inspection op,
-        unlike gemini_health. Picker/menu structure is UNVERIFIED:
-        an unopenable picker yields an empty model list plus a
-        note, never invented labels."""
+        """Read what the model picker offers on the new-chat
+        view: the visible model labels (from the opened menu),
+        which one is selected, and whether the Chat/Task toggle
+        is present there (and its current selection). The
+        selection's primary source is the CLOSED picker's own
+        label (picker-primary-text, CALIBRATED live 2026-12-08);
+        the menu's checked item is the fallback. Launches the
+        browser and navigates to the app page — this is an
+        inspection op, unlike gemini_health. When neither read
+        works the model list is empty plus a note — labels are
+        never invented."""
         await self.start()
         page = await self._any_page()
         await page.goto(GEMINI_APP, wait_until="domcontentloaded",
                         timeout=60_000)
+        primary = await self._read_selected_model_text(page)
         models: list[dict] = []
         note = None
-        picker = page.locator(SEL_MODEL_PICKER)  # UNVERIFIED
-        if await picker.count() == 0:
-            note = "model picker not found (UNVERIFIED selector)"
-        else:
-            try:
-                await picker.first.click()
-                await page.wait_for_timeout(800)
-                models = await page.evaluate(_MODELS_JS)
-                await page.keyboard.press("Escape")
-            except Exception as exc:  # noqa: BLE001 - reported
-                note = f"model picker did not open/read: {exc!r}"
+        items = await self._open_model_menu(page)
+        if items is not None:
+            models = [item for item in items
+                      if isinstance(item, dict)]
+            await self._close_model_menu(page)
+        if primary is None and not models:
+            note = ("model picker not found (no picker label "
+                    "read and the menu did not open)")
         sigs = {label: await self._toggle_signature(page, label)
                 for label in ("Chat", "Task")}
         toggle_present = all(sig is not None for sig in sigs.values())
-        selected = next((m["label"] for m in models
-                         if m.get("selected")), None)
+        selected = primary if primary is not None else next(
+            (m["label"] for m in models if m.get("selected")), None)
         return {"models": models, "selected": selected,
                 "task_toggle": {
                     "present": toggle_present,
@@ -1893,10 +1983,8 @@ class GeminiDriver:
                 "|| ''"))
         except Exception:  # noqa: BLE001 - menu text may still work
             pass
-        picker = page.locator(SEL_MODEL_PICKER)  # UNVERIFIED
         try:
-            if await picker.count() > 0:
-                await picker.first.click()
+            if await self._click_model_picker(page) is not None:
                 await page.wait_for_timeout(600)
                 texts.append(await page.evaluate(
                     "() => (document.body && document.body.innerText) "
@@ -2563,34 +2651,40 @@ class GeminiDriver:
         return result
 
     async def set_model(self, page: Page, model: str) -> dict:
-        """Select a model in the picker by visible label (e.g. 'Neon').
-
-        UNVERIFIED: menu structure and labels must be confirmed live.
-        """
-        picker = page.locator(SEL_MODEL_PICKER)
-        if await picker.count() == 0:
+        """Select a model in the picker by visible label (e.g.
+        'Neon'). Best-effort — send_prompt's strict_model path is
+        the verified one. Opens the menu via the calibrated
+        picker-label path (_open_model_menu) and clicks the
+        matching option."""
+        items = await self._open_model_menu(page)
+        if not items:
             return {"model": None,
-                    "warning": "Model picker not found (UNVERIFIED selector)."}
-        await picker.first.click()
+                    "warning": "Model picker not found or its menu "
+                               "did not open."}
         option = page.get_by_text(model, exact=False)
         if await option.count() == 0:
+            await self._close_model_menu(page)
             return {"model": None,
-                    "warning": f"No menu entry matching {model!r} (UNVERIFIED)."}
+                    "warning": f"No menu entry matching {model!r}."}
         await option.first.click()
         return {"model": model}
 
     # -- strict model verification (P0-4) ------------------------------
     #
-    # set_model above is best-effort: when its UNVERIFIED selector
-    # missed, a send still went out under whatever model happened
-    # to be selected (observed in production: NEON requested, the
-    # picker never even opened, the prompt sent anyway). The
-    # strict path below exists for callers who would rather not
-    # send at all: verify_model() reads the OPEN menu (the same
-    # _MODELS_JS extraction get_models uses), switches the
-    # selection when needed, then RE-READS the menu and only
-    # reports verified when the requested model positively shows
-    # as selected.
+    # set_model above is best-effort: when the picker could not be
+    # read, a send still went out under whatever model happened to
+    # be selected (observed in production: NEON requested, the old
+    # aria-label picker selector never even matched, the prompt
+    # sent anyway). The strict path below exists for callers who
+    # would rather not send at all. Its primary evidence is the
+    # CLOSED picker's own label — the picker-primary-text span the
+    # live UI renders with the selected model's name (CALIBRATED
+    # 2026-12-08) — read via _read_selected_model_text(); the
+    # opened menu (_MODELS_JS, the same extraction get_models
+    # uses) supplies the options and a checked-item cross-check.
+    # verify_model() only reports verified when one of those
+    # reads positively shows the requested model selected (after
+    # the switch, when one was needed).
 
     @staticmethod
     def _model_label_matches(label: str | None, model: str) -> bool:
@@ -2605,15 +2699,85 @@ class GeminiDriver:
         label = label.strip()
         return label == model or label.startswith(model)
 
+    @staticmethod
+    def _choose_picker_candidate(facts) -> int | None:
+        """Index of the picker-primary-text fact that names the
+        selected model, or None. Preference: a span carried by a
+        clickable element (the closed picker button) over a bare
+        span; among peers the LOWEST on the page (the composer
+        sits at the bottom); then DOM order. Pure —
+        fixture-tested."""
+        best = None
+        best_key = None
+        for idx, fact in enumerate(facts or []):
+            if not isinstance(fact, dict):
+                continue
+            if not (fact.get("text") or "").strip():
+                continue
+            top = fact.get("top")
+            key = (1 if fact.get("clickable") else 0,
+                   top if isinstance(top, (int, float)) else -1)
+            if best_key is None or key > best_key:
+                best, best_key = idx, key
+        return best
+
+    async def _picker_text_facts(self, page: Page) -> list:
+        """Visible picker-primary-text facts (see
+        _MODEL_PICKER_TEXT_JS); a JS failure reads as no facts."""
+        try:
+            return await page.evaluate(_MODEL_PICKER_TEXT_JS) or []
+        except Exception:  # noqa: BLE001 - no evidence
+            return []
+
+    async def _read_selected_model_text(self, page: Page) -> str | None:
+        """The selected model's name as the CLOSED picker button
+        displays it (picker-primary-text), or None when no such
+        label is on the page. Opens nothing."""
+        facts = await self._picker_text_facts(page)
+        idx = self._choose_picker_candidate(facts)
+        if idx is None:
+            return None
+        return (facts[idx].get("text") or "").strip() or None
+
+    async def _click_model_picker(self, page: Page) -> str | None:
+        """Click the model picker's closed button to open its
+        menu. Primary path (CALIBRATED): tag the clickable
+        ancestor of the chosen picker-primary-text span and click
+        it. Fallback: the legacy SEL_MODEL_PICKER locator.
+        Returns "primary" / "legacy" / None (nothing clickable
+        found or every click failed)."""
+        facts = await self._picker_text_facts(page)
+        idx = self._choose_picker_candidate(facts)
+        if idx is not None:
+            try:
+                tagged = await page.evaluate(_MODEL_PICKER_TAG_JS,
+                                             idx)
+            except Exception:  # noqa: BLE001 - fall through
+                tagged = False
+            if tagged:
+                button = page.locator(SEL_MODEL_PICKER_TAGGED)
+                try:
+                    if await button.count() > 0:
+                        await button.first.click()
+                        return "primary"
+                except Exception:  # noqa: BLE001 - fall through
+                    pass
+        picker = page.locator(SEL_MODEL_PICKER)
+        try:
+            if await picker.count() > 0:
+                await picker.first.click()
+                return "legacy"
+        except Exception:  # noqa: BLE001 - callers report it
+            return None
+        return None
+
     async def _open_model_menu(self, page: Page) -> list | None:
         """Open the model picker and read its items (_MODELS_JS),
         LEAVING the menu open on success. None when the picker is
         absent or the menu does not open/read."""
-        picker = page.locator(SEL_MODEL_PICKER)  # UNVERIFIED
-        if await picker.count() == 0:
+        if await self._click_model_picker(page) is None:
             return None
         try:
-            await picker.first.click()
             await page.wait_for_timeout(800)
             return await page.evaluate(_MODELS_JS)
         except Exception:  # noqa: BLE001 - unreadable is a result
@@ -2636,15 +2800,29 @@ class GeminiDriver:
     async def verify_model(self, page: Page, model: str) -> dict:
         """Verify (switching if needed) that `model` is the
         picker's selected model. Returns {verified, selected,
-        options, note} — verified ONLY when a menu read positively
-        shows the requested model selected (after the switch,
-        when one was needed). The picker is never left open."""
+        options, note}.
+
+        Evidence order: (1) the CLOSED picker's label
+        (picker-primary-text) already naming `model` verifies
+        with no menu open and no click; (2) the opened menu's
+        checked item naming `model` verifies; (3) otherwise the
+        matching menu option is clicked and the switch verifies
+        only when a RE-READ positively shows `model` selected —
+        the picker label first, the reopened menu's checked item
+        as fallback. The picker is never left open."""
+        primary = await self._read_selected_model_text(page)
+        if self._model_label_matches(primary, model):
+            return {"verified": True, "selected": primary,
+                    "options": [],
+                    "note": "picker label already shows the "
+                            "requested model"}
         items = await self._open_model_menu(page)
         if not items:
-            return {"verified": False, "selected": None,
+            return {"verified": False, "selected": primary,
                     "options": [],
-                    "note": "model picker could not be opened/read "
-                            "(UNVERIFIED selector)"}
+                    "note": "model picker menu could not be "
+                            "opened/read and its label does not "
+                            "show the requested model"}
         options = [str(item.get("label") or "")
                    for item in items if isinstance(item, dict)]
         selected = self._selected_model_label(items)
@@ -2652,13 +2830,16 @@ class GeminiDriver:
             await self._close_model_menu(page)
             return {"verified": True, "selected": selected,
                     "options": options,
-                    "note": "requested model already selected"}
+                    "note": "menu shows the requested model "
+                            "selected"}
         target = next(
             (label for label in options
              if self._model_label_matches(label, model)), None)
         if target is None:
             await self._close_model_menu(page)
-            return {"verified": False, "selected": selected,
+            return {"verified": False,
+                    "selected": (selected if selected is not None
+                                 else primary),
                     "options": options,
                     "note": f"requested model {model!r} is not "
                             "among the picker's options"}
@@ -2679,7 +2860,14 @@ class GeminiDriver:
                     "options": options,
                     "note": f"clicking the {model!r} option failed: "
                             f"{exc!r}"}
-        # Re-read: only a positive selected marker verifies.
+        # Confirm the switch: the closed picker's label is the
+        # primary re-read; the reopened menu is the fallback.
+        primary = await self._read_selected_model_text(page)
+        if self._model_label_matches(primary, model):
+            return {"verified": True, "selected": primary,
+                    "options": options,
+                    "note": "selection switched; picker label "
+                            "confirms"}
         items = await self._open_model_menu(page)
         selected = self._selected_model_label(items)
         if items:
@@ -2688,20 +2876,26 @@ class GeminiDriver:
                        if isinstance(item, dict)]
         await self._close_model_menu(page)
         verified = self._model_label_matches(selected, model)
-        return {"verified": verified, "selected": selected,
+        return {"verified": verified,
+                "selected": (selected if selected is not None
+                             else primary),
                 "options": options,
                 "note": ("selection switched and verified"
                          if verified else
-                         "clicked the option but the re-read does "
-                         "not show it selected")}
+                         "clicked the option but neither the "
+                         "picker label nor the menu re-read shows "
+                         "it selected")}
 
     async def get_current_model(self, chat_id: str | None = None) -> dict:
         """Read the model picker's current selection on a chat
         page (or the account's current page): {selected_model,
-        options_visible, verified}. verified means a menu read
-        positively identified the selected entry — an unopenable
-        picker yields selected_model None and verified False,
-        never a guessed label."""
+        options_visible, verified}. The CLOSED picker's label
+        (picker-primary-text) is the primary source and verifies
+        on its own; the opened menu supplies options_visible and
+        a checked-item cross-check. verified is True when either
+        read positively identifies the selection; when neither
+        does, selected_model is None and verified False — never
+        a guessed label."""
         if chat_id:
             page = await self._page_for(chat_id)
         else:
@@ -2711,20 +2905,23 @@ class GeminiDriver:
                 await page.goto(GEMINI_APP,
                                 wait_until="domcontentloaded",
                                 timeout=60_000)
+        primary = await self._read_selected_model_text(page)
         items = await self._open_model_menu(page)
         await self._close_model_menu(page)
-        if not items:
-            return {"selected_model": None, "options_visible": [],
-                    "verified": False,
-                    "note": "model picker could not be opened/read "
-                            "(UNVERIFIED selector)"}
-        selected = self._selected_model_label(items)
+        menu_selected = self._selected_model_label(items)
+        options = [str(item.get("label") or "")
+                   for item in items
+                   if isinstance(item, dict)] if items else []
+        selected = (primary if primary is not None
+                    else menu_selected)
+        verified = selected is not None
         return {"selected_model": selected,
-                "options_visible": [str(item.get("label") or "")
-                                    for item in items
-                                    if isinstance(item, dict)],
-                "verified": selected is not None,
-                "note": None}
+                "options_visible": options,
+                "verified": verified,
+                "note": (None if verified else
+                         "model picker could not be read (no "
+                         "picker-primary-text label and the menu "
+                         "did not open)")}
 
     async def send_prompt(self, chat_id: str, text: str,
                           task_mode: bool = False,
