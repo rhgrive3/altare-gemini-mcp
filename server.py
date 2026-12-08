@@ -42,6 +42,12 @@ Env vars:
                no credential inputs, no payment/consent/destructive
                dialogs — those surface as pending_dialog instead).
                "0" disables clicking; detection still runs.
+  WATCHER      "1" (default) runs the resident chat watcher
+               (watcher.py): chats observed generating are polled
+               to completion in-server, independent of any client
+               polling. "0" disables it entirely.
+  WATCH_FILE   watch-set path (default /data/watch.json — under
+               the data folder so the set survives redeploys)
   MAX_BROWSERS cap on simultaneously running account browsers
                (default 2 — the 4 GiB container cannot run more;
                profiles on disk are unlimited). Before a launch
@@ -72,6 +78,7 @@ import asyncio
 import base64
 import hmac
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import parse_qs
 
@@ -92,6 +99,7 @@ from gemini_driver import (
 from approvals_log import ApprovalsLog
 from disk_tools import build_usage_report, cleanup_profiles, resolve_data_dir
 from jobs_ledger import JobsLedger
+from watcher import ChatWatcher, WatchStore, parse_watcher_enabled
 
 TOKEN = os.environ.get("MCP_TOKEN", "")
 if not TOKEN:
@@ -103,6 +111,8 @@ UPLOAD_DIR = os.environ.get("UPLOAD_DIR", "/data/files")
 JOBS_FILE = os.environ.get("JOBS_FILE", "/data/jobs.json")
 APPROVALS_FILE = os.environ.get("APPROVALS_FILE",
                                 "/data/approvals.json")
+WATCH_FILE = os.environ.get("WATCH_FILE", "/data/watch.json")
+WATCHER_ENABLED = parse_watcher_enabled(os.environ.get("WATCHER"))
 PORT = int(os.environ.get("PORT", "8000"))
 HEADLESS = os.environ.get("HEADLESS", "1") != "0"
 NOVNC_DIR = Path(os.environ.get("NOVNC_DIR", "/opt/novnc"))
@@ -114,7 +124,30 @@ verifier = StaticTokenVerifier(
     required_scopes=["gemini:use"],
 )
 
-mcp = FastMCP("gemini-remote", auth=verifier)
+@asynccontextmanager
+async def _app_lifespan(_app):
+    """App startup/shutdown: run the resident chat watcher
+    (watcher.py) for the app's lifetime. The watcher global is
+    created further below with the registry/ledger — it is
+    resolved here at startup time, not at import time. A watcher
+    failure never fails startup."""
+    w = globals().get("watcher")
+    if w is not None:
+        try:
+            await w.start()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[watcher] startup failed: {exc!r}", flush=True)
+    try:
+        yield
+    finally:
+        if w is not None:
+            try:
+                await w.stop()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+mcp = FastMCP("gemini-remote", auth=verifier, lifespan=_app_lifespan)
 # Approvals log (auto-approval audit trail on disk; see
 # approvals_log.py). Recording is best-effort by design — a log
 # failure never fails the click it records.
@@ -131,6 +164,28 @@ driver = registry.get("default")
 # Recording is best-effort by design — a ledger failure never fails
 # the operation it records.
 ledger = JobsLedger(JOBS_FILE)
+
+
+async def _watcher_state_pass(label: str, chat_id: str) -> dict:
+    """The watcher's poll: the SAME state pass the gemini_get_state
+    tool runs — driver get_state (whose auto-approve pass clicks
+    in-scope approval dialogs) plus the jobs-ledger recording via
+    _record_state (defined below; resolved at call time). A down
+    browser is relaunched by the driver's own start path, so the
+    MAX_BROWSERS cap machinery applies unchanged."""
+    result = await registry.get(label).get_state(chat_id)
+    _record_state(label, chat_id, result)
+    return result
+
+
+# Resident chat watcher (watcher.py): polls chats seen generating
+# until they finish — mechanically, in-server, independent of any
+# client polling. Started/stopped by the app lifespan above;
+# WATCHER=0 disables it. Observations flow in via _notify_watcher.
+watcher = ChatWatcher(WatchStore(WATCH_FILE),
+                      driver_for=registry.get,
+                      state_pass=_watcher_state_pass,
+                      enabled=WATCHER_ENABLED)
 
 
 def _err(exc: Exception) -> dict:
@@ -162,6 +217,21 @@ def _with_launch_report(label: str, result):
     return merged
 
 
+def _notify_watcher(label: str, chat_id: str | None,
+                    state) -> None:
+    """Feed one send/state observation to the resident watcher:
+    "generating" enters the chat into the watch set, "finished"
+    takes it out. Best-effort — the watcher never fails the
+    operation it observes."""
+    try:
+        if state == "generating":
+            watcher.add(label, chat_id)
+        elif state == "finished":
+            watcher.remove(label, chat_id)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _record_send(label: str, requested_chat_id: str, text: str,
                  task_mode: bool, model: str | None,
                  result: dict | None = None,
@@ -182,6 +252,7 @@ def _record_send(label: str, requested_chat_id: str, text: str,
             state = "send_unconfirmed"
         ledger.record_send(label, (result or {}).get("chat_id"),
                            text, task_mode, model, state)
+        _notify_watcher(label, (result or {}).get("chat_id"), state)
     except Exception:  # noqa: BLE001 - the ledger never fails a send
         pass
 
@@ -192,6 +263,7 @@ def _record_state(label: str, chat_id: str, result: dict) -> None:
         ledger.update_state(label, chat_id,
                             result.get("state", "unknown"),
                             latest_reply=result.get("latest_reply"))
+        _notify_watcher(label, chat_id, result.get("state"))
     except Exception:  # noqa: BLE001
         pass
 
@@ -730,6 +802,25 @@ async def gemini_get_approvals(account: str = "",
         label = sanitize_account_label(account) if account else None
         entries = approvals_log.list_entries(label, chat_id or None)
         return {"count": len(entries), "approvals": entries}
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+
+
+@mcp.tool
+async def gemini_get_watch() -> dict:
+    """Report the resident chat watcher (watcher.py): {enabled,
+    running, poll_interval_seconds, chats: [{account, chat_id,
+    watching_since, last_state, polls}]}.
+
+    The watcher is a background task inside this server: every
+    chat observed generating (by gemini_send_prompt /
+    gemini_get_state) is polled with the same state pass
+    gemini_get_state runs — auto-approve included — until it
+    finishes, independent of any client polling. The watch set
+    persists across restarts (WATCH_FILE). Enabled unless
+    WATCHER=0. This tool only reports; it starts/stops nothing."""
+    try:
+        return watcher.status()
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 

@@ -45,6 +45,7 @@ MCP client ──HTTPS──▶ Altare Docker App  https://<app>.go.altare.globa
 | `jobs_ledger.py` | On-disk jobs ledger (`/data/jobs.json`): per-account send/state history with atomic-ish writes and corruption tolerance |
 | `approvals_log.py` | On-disk approvals log (`/data/approvals.json`): every auto-approved dialog (account, chat, button, dialog text, matched action words, time), same write/corruption rules as the jobs ledger |
 | `disk_tools.py` | Data-folder disk tooling: read-only usage attribution (per top-level entry, per profile) and the whitelist-only Chrome cache cleanup behind `server_disk_usage` / `server_cleanup_caches` |
+| `watcher.py` | Resident chat watcher: background poll loop + persisted watch set (`/data/watch.json`) behind `gemini_get_watch` — see "Resident watcher" below |
 | `Dockerfile` | Playwright Python base image + TigerVNC Xvnc; copies the vendored noVNC client from `novnc/` |
 | `research.md` | Altare / FastMCP / ChatGPT-connector research with sources |
 
@@ -69,9 +70,9 @@ Every tool below takes an optional `account` label (default
 `gemini_get_models(account)`, `gemini_get_limits(account)`,
 `gemini_batch_send(items)`, `gemini_wait_any(targets, timeout_seconds)`,
 `gemini_batch_get_state(targets)`, `gemini_get_agents(account, chat_id)`,
-`gemini_get_approvals(account?, chat_id?)`,
+`gemini_get_approvals(account?, chat_id?)`, `gemini_get_watch()`,
 `server_disk_usage()`, `server_cleanup_caches()`
-(30 tools).
+(31 tools).
 
 On an existing chat, `gemini_get_state` (and `gemini_switch_chat`)
 waits for the conversation to finish rendering before reporting —
@@ -80,6 +81,9 @@ to ~12s, so a just-opened chat no longer reads as a false
 "finished, 0 replies". `gemini_list_chats` likewise waits out the
 sidebar render and reads the conversation links (`/app/<id>`
 anchors) document-wide, instead of scraping a `nav` locator once.
+It is also cold-start safe: a down browser is launched first and
+a blank (`about:blank`) page is navigated to the app before
+extracting.
 
 `browser_status()` keeps its historical shape — the top-level fields
 describe the **default** account — and adds an `accounts` map with a
@@ -113,6 +117,34 @@ if the prompt already appears there, it does NOT resend
 Caveat: the ledger truncates prompts at 500 chars, so a retried
 prompt longer than that is resent in its recorded (truncated)
 form, flagged via `prompt_may_be_truncated`.
+
+### Resident watcher
+
+A background task inside the server (started/stopped with the app
+lifespan; `watcher.py`) mechanically watches chats to completion,
+so completion no longer depends on a client polling
+`gemini_get_state`. A chat enters the watch set whenever
+`gemini_send_prompt` or `gemini_get_state` observes it generating,
+and leaves when a poll shows it finished. Every ~20s (staggered
+per chat) the watcher polls each watched chat with the same state
+pass `gemini_get_state` runs — driver `get_state`, auto-approve
+pass included — and records the outcome in the jobs ledger, so a
+finished generation (and any approval clicked on the way) is on
+record even if no client ever asks again. The set persists at
+`WATCH_FILE` (default `/data/watch.json`), so a restart/redeploy
+resumes watching the same chats; a chat whose polls fail 10 times
+in a row is dropped and the drop is logged. Polls take the
+driver's operation lock non-blockingly — a chat whose account is
+mid-send or mid-login-handover is skipped that tick, never raced —
+and a down browser is relaunched through the driver's normal
+start path, so the `MAX_BROWSERS` cap applies unchanged. The
+watcher never sends prompts and never clicks anything beyond the
+auto-approve path inside the state pass. `gemini_get_watch()`
+reports `{enabled, running, poll_interval_seconds, chats}`.
+Set `WATCHER=0` to disable it entirely. Honest note: it only
+watches chats the server has seen send/generate — a chat created
+entirely outside this server is not watched until some tool call
+observes it generating here.
 
 ### Auto-approval of in-app prompts
 
@@ -254,6 +286,8 @@ the `raw_texts` of a live running Task chat.
 | `UPLOAD_DIR` | no | `/data/files` | Only files under here can be attached via `gemini_upload_file`; content uploads are written here and downloads land here too. |
 | `JOBS_FILE` | no | `/data/jobs.json` | Jobs ledger path (send/state history per account+chat). **Must be inside the data folder** to survive redeploys. |
 | `APPROVALS_FILE` | no | `/data/approvals.json` | Approvals log path — every auto-approved dialog is recorded here (see `gemini_get_approvals`). **Must be inside the data folder** to survive redeploys. |
+| `WATCHER` | no | `1` | `1` = the resident chat watcher runs (see "Resident watcher"): chats observed generating are polled to completion in-server. `0` disables it entirely. |
+| `WATCH_FILE` | no | `/data/watch.json` | Watch-set path for the resident watcher. **Must be inside the data folder** to survive redeploys. |
 | `DATA_DIR` | no | (parent of `PROFILE_DIR`) | The data folder the disk tools (`server_disk_usage` / `server_cleanup_caches`) report on. Defaults to the common parent of `PROFILE_DIR` / `ACCOUNTS_DIR`, i.e. `/data`; set it only for non-standard layouts. |
 | `AUTO_APPROVE` | no | `1` | `1` = the driver clicks Gemini in-app approval prompts itself (strict scope — never auth pages, credential inputs, payment/consent/destructive dialogs; those surface as `pending_dialog`). `0` disables clicking; detection and `pending_dialog` reporting still work. |
 | `MAX_BROWSERS` | no | `2` | Cap on simultaneously running account browsers. Before a launch that would exceed the cap, the least-recently-used **idle** browsers are closed (a browser in login mode or with a generating chat is never closed; if all are busy the launch proceeds with a `browser_cap_warning`). Profiles on disk are unlimited — only *running* browsers are capped. Tool results report closures as `closed_idle_browsers`. |
@@ -437,5 +471,5 @@ the URL.
 
 ## Local syntax check
 
-`python3 -m py_compile server.py gemini_driver.py disk_tools.py` — no server/browser is
+`python3 -m py_compile server.py gemini_driver.py disk_tools.py watcher.py` — no server/browser is
 started by design in this repo's checks.

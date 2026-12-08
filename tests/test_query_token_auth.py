@@ -7,7 +7,7 @@ turns it into the usual Authorization header. Checks:
   2. POST /mcp initialize, wrong ?token=              -> 401
   3. POST /mcp initialize, no token at all            -> 401
   4. POST /mcp initialize, bearer header              -> 200
-  5. tools/list with header auth                      -> 30 tools
+  5. tools/list with header auth                      -> 31 tools
 
 Run with a python that has fastmcp + playwright + httpx installed:
     python3 tests/test_query_token_auth.py
@@ -18,9 +18,15 @@ Exits non-zero on the first failed check.
 import json
 import os
 import sys
+import tempfile
 
 TOKEN = "smoke-test-token-not-the-real-one"
 os.environ["MCP_TOKEN"] = TOKEN
+# Keep the resident watcher's persisted set out of the production
+# default (/data/watch.json): the app lifespan starts the watcher
+# under TestClient, and it must find an empty, throwaway set.
+os.environ["WATCH_FILE"] = os.path.join(
+    tempfile.mkdtemp(prefix="gemini-mcp-qta-"), "watch.json")
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -79,7 +85,7 @@ def main():
         session_id = r.headers.get("mcp-session-id")
         check("session id issued", bool(session_id), True)
 
-        # 5. tools/list with header auth -> all 30 tools.
+        # 5. tools/list with header auth -> all 31 tools.
         session_headers = {**AUTH_HEADERS, "mcp-session-id": session_id}
         client.post("/mcp",
                     json={"jsonrpc": "2.0",
@@ -91,7 +97,7 @@ def main():
                         headers=session_headers)
         check("tools/list status", r.status_code, 200)
         tools = _result_payload(r)["result"]["tools"]
-        check("tools/list count", len(tools), 30)
+        check("tools/list count", len(tools), 31)
 
     print("all query-token auth checks passed")
 

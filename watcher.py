@@ -1,0 +1,409 @@
+"""Resident chat watcher: mechanical completion-watching, in-server.
+
+Until now, a Gemini chat's generation was only observed while some
+CLIENT (ChatGPT, a tool caller) happened to poll gemini_get_state —
+send a prompt via ChatGPT and the reply "comes back" immediately,
+so in practice nobody watched, and approval dialogs that appeared
+mid-generation sat unclicked until the next manual check. The
+watcher removes the client from that loop: it lives inside this
+server as an asyncio background task and polls every chat the
+server has SEEN generating, on its own clock.
+
+Behaviour:
+  - Started at app startup (FastMCP lifespan, see server.py) and
+    stopped cleanly at shutdown. Env WATCHER=0/false/no/off
+    disables it entirely (no task, no polls; the watch set is
+    still reported by gemini_get_watch as disabled).
+  - Watch set: a chat enters when send_prompt or get_state (tool
+    layer, or the watcher itself) observes it generating, and
+    leaves when a poll shows it finished. The set is persisted to
+    disk (env WATCH_FILE, default /data/watch.json) with the same
+    atomic-write / corruption-tolerant rules as the jobs ledger,
+    so a restart or redeploy resumes watching the same chats.
+  - Poll loop: every POLL_INTERVAL_SECONDS, each due chat gets the
+    SAME state pass the gemini_get_state tool runs (driver
+    get_state — which includes the auto-approve pass — plus the
+    jobs-ledger recording, via the injected state_pass callable).
+    Polls are staggered so several watched chats do not fire at
+    once. A chat whose polls keep failing (state "unknown" or a
+    raised pass) is dropped after MAX_CONSECUTIVE_FAILURES
+    consecutive failures, with the drop logged.
+  - Browser care: a watched chat whose account browser is DOWN is
+    relaunched by the state pass itself (driver get_state ->
+    _page_for -> start()), i.e. through the registry's normal
+    launch path, so the MAX_BROWSERS cap machinery (LRU-idle
+    eviction, never the login-handover account) applies unchanged.
+    The watcher launches nothing by itself. An account in login
+    handover is never polled.
+  - Locking: each poll takes the driver's operation_lock — the
+    same lock send_prompt holds — but NON-blockingly: a locked
+    driver means a live operation is in flight, so that chat is
+    skipped this tick (not a failure) instead of racing it.
+  - The watcher NEVER sends prompts and never clicks anything
+    beyond the auto-approve path inside the state pass.
+
+Honest scope note: the watcher only watches chats this server has
+seen send/generate. A chat created entirely outside this server
+(other device, other client) is not watched until some tool call
+observes it generating here.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import threading
+import time
+import zlib
+
+WATCH_VERSION = 1
+# Poll cadence: how often a watched chat is re-checked. 20s keeps
+# completion latency low without hammering the Gemini UI; the
+# per-chat due times are staggered across the interval.
+POLL_INTERVAL_SECONDS = 20.0
+# Pause between individual polls inside one tick, so a tick that
+# finds several chats due does not fire them all in the same
+# instant.
+STAGGER_SECONDS = 2.0
+# Consecutive failed polls (exception or non-generating/
+# non-finished state) after which a chat is dropped from the set.
+MAX_CONSECUTIVE_FAILURES = 10
+
+
+def parse_watcher_enabled(raw: str | None) -> bool:
+    """WATCHER env value -> bool. Default ON; only an explicit
+    0/false/no/off disables the resident watcher."""
+    if raw is None:
+        return True
+    return str(raw).strip().lower() not in ("0", "false", "no", "off")
+
+
+class WatchStore:
+    """Thread-safe JSON file holding the watch set.
+
+    Shape: {"version": 1, "chats": {"<account>": {"<chat_id>":
+    {"since": epoch, "last_state": str|None, "polls": int,
+    "failures": int}}}}. Same robustness rules as the jobs ledger:
+    atomic-ish writes (temp file + os.replace), corruption loads
+    as empty, and a failed save is swallowed (printed) — the store
+    is a record, never a reason to fail a poll."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self._lock = threading.Lock()
+
+    def load(self) -> dict:
+        """The persisted watch set as {account: {chat_id: entry}}.
+        ANY problem (missing file, bad JSON, wrong shape) yields
+        an empty set. Never raises."""
+        try:
+            with open(self.path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:  # noqa: BLE001 - corruption-tolerant
+            return {}
+        if not isinstance(data, dict) \
+                or not isinstance(data.get("chats"), dict):
+            return {}
+        out: dict = {}
+        for label, chats in data["chats"].items():
+            if not isinstance(chats, dict):
+                continue
+            bucket = {}
+            for chat_id, entry in chats.items():
+                if not isinstance(entry, dict):
+                    continue
+                bucket[str(chat_id)] = {
+                    "since": float(entry.get("since") or 0.0),
+                    "last_state": entry.get("last_state"),
+                    "polls": int(entry.get("polls") or 0),
+                    "failures": int(entry.get("failures") or 0),
+                }
+            if bucket:
+                out[str(label)] = bucket
+        return out
+
+    def save(self, chats: dict) -> None:
+        """Persist {account: {chat_id: entry}} (only the durable
+        fields are written). Best-effort: never raises."""
+        try:
+            directory = os.path.dirname(self.path) or "."
+            os.makedirs(directory, exist_ok=True)
+            payload = {"version": WATCH_VERSION, "chats": {}}
+            for label, bucket in chats.items():
+                payload["chats"][label] = {
+                    chat_id: {
+                        "since": entry.get("since", 0.0),
+                        "last_state": entry.get("last_state"),
+                        "polls": entry.get("polls", 0),
+                        "failures": entry.get("failures", 0),
+                    }
+                    for chat_id, entry in bucket.items()}
+            tmp = f"{self.path}.tmp-{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False)
+            os.replace(tmp, self.path)
+        except Exception as exc:  # noqa: BLE001 - never crash a poll
+            print(f"[watcher] save to {self.path} failed: {exc!r}",
+                  flush=True)
+
+
+class ChatWatcher:
+    """The resident watcher. Dependencies are injected so the
+    whole state machine is testable with fake drivers:
+
+      store       WatchStore (persistence)
+      driver_for  callable(label) -> driver with .is_running,
+                  .operation_lock (asyncio.Lock), .in_login_mode
+      state_pass  async callable(label, chat_id) -> get_state-
+                  shaped dict; in production this is the tool
+                  layer's pass (driver get_state + jobs-ledger
+                  recording). It relaunches a down browser through
+                  the driver's normal start path.
+    """
+
+    def __init__(self, store: WatchStore, driver_for, state_pass,
+                 *, enabled: bool = True,
+                 interval: float = POLL_INTERVAL_SECONDS,
+                 stagger: float = STAGGER_SECONDS,
+                 max_failures: int = MAX_CONSECUTIVE_FAILURES,
+                 clock=time.time, monotonic=time.monotonic,
+                 sleep=asyncio.sleep) -> None:
+        self._store = store
+        self._driver_for = driver_for
+        self._state_pass = state_pass
+        self.enabled = bool(enabled)
+        self.interval = float(interval)
+        self.stagger = float(stagger)
+        self.max_failures = int(max_failures)
+        self._clock = clock
+        self._monotonic = monotonic
+        self._sleep = sleep
+        # (account, chat_id) -> entry dict (durable fields plus
+        # the in-memory-only "next_due" monotonic timestamp).
+        self._entries: dict[tuple[str, str], dict] = {}
+        self._task: asyncio.Task | None = None
+        self._stop: asyncio.Event | None = None
+
+    # -- watch-set mutation -------------------------------------------
+
+    def _stagger_offset(self, label: str, chat_id: str) -> float:
+        """Deterministic per-chat offset inside one interval, so
+        first polls of different chats do not align."""
+        if self.interval <= 0:
+            return 0.0
+        seed = zlib.crc32(f"{label}:{chat_id}".encode("utf-8"))
+        return (seed % 1000) / 1000.0 * self.interval
+
+    def _persist(self) -> None:
+        chats: dict = {}
+        for (label, chat_id), entry in self._entries.items():
+            chats.setdefault(label, {})[chat_id] = entry
+        self._store.save(chats)
+
+    def add(self, label: str, chat_id: str | None,
+            state: str = "generating") -> None:
+        """Enter (or refresh) a chat in the watch set. Called by
+        the tool layer whenever a send or a state observation sees
+        the chat generating. A no-op when disabled or chat-less."""
+        if not self.enabled or not chat_id:
+            return
+        key = (label, chat_id)
+        entry = self._entries.get(key)
+        if entry is None:
+            self._entries[key] = {
+                "since": self._clock(),
+                "last_state": state,
+                "polls": 0,
+                "failures": 0,
+                "next_due": self._monotonic()
+                + self._stagger_offset(label, chat_id),
+            }
+            print(f"[watcher] watching {label}/{chat_id}", flush=True)
+        else:
+            entry["last_state"] = state
+        self._persist()
+
+    def remove(self, label: str, chat_id: str | None) -> None:
+        """Leave the watch set (finished, or dropped). Idempotent."""
+        if not chat_id:
+            return
+        if self._entries.pop((label, chat_id), None) is not None:
+            self._persist()
+
+    def __contains__(self, key: tuple[str, str]) -> bool:
+        return key in self._entries
+
+    # -- polling --------------------------------------------------------
+
+    async def poll_entry(self, label: str, chat_id: str) -> str:
+        """One poll of one watched chat. Returns the outcome:
+        "generating" / "finished" (entry removed) / "failed"
+        (failure counted) / "dropped" (failure bound reached,
+        entry removed) / "skipped_busy" / "skipped_login" /
+        "not_watched". Never raises."""
+        key = (label, chat_id)
+        entry = self._entries.get(key)
+        if entry is None:
+            return "not_watched"
+        try:
+            driver = self._driver_for(label)
+        except Exception as exc:  # noqa: BLE001 - counts as a failure
+            return self._note_failure(key, entry, f"driver: {exc!r}")
+        if getattr(driver, "in_login_mode", False):
+            # Never disturb a login handover; not a failure.
+            entry["next_due"] = self._monotonic() + self.interval
+            return "skipped_login"
+        lock = driver.operation_lock
+        if lock.locked():
+            # A live operation (e.g. a user's send) holds the
+            # driver: skip this tick, do not queue on the lock.
+            entry["next_due"] = self._monotonic() + self.interval
+            return "skipped_busy"
+        try:
+            async with lock:
+                result = await self._state_pass(label, chat_id)
+        except Exception as exc:  # noqa: BLE001 - counts as a failure
+            return self._note_failure(key, entry, f"pass: {exc!r}")
+        state = (result or {}).get("state")
+        entry["polls"] = entry.get("polls", 0) + 1
+        if state == "finished":
+            # Completion is already in the jobs ledger — the state
+            # pass records it. The chat leaves the set.
+            self._entries.pop(key, None)
+            self._persist()
+            print(f"[watcher] finished {label}/{chat_id} "
+                  f"(polls={entry['polls']})", flush=True)
+            return "finished"
+        if state == "generating":
+            entry["last_state"] = "generating"
+            entry["failures"] = 0
+            entry["next_due"] = self._monotonic() + self.interval
+            self._persist()
+            return "generating"
+        return self._note_failure(
+            key, entry, f"state {state!r}")
+
+    def _note_failure(self, key, entry, why: str) -> str:
+        entry["failures"] = entry.get("failures", 0) + 1
+        entry["polls"] = entry.get("polls", 0) + 1
+        if entry["failures"] >= self.max_failures:
+            self._entries.pop(key, None)
+            self._persist()
+            print(f"[watcher] dropping {key[0]}/{key[1]} after "
+                  f"{entry['failures']} consecutive failures "
+                  f"({why})", flush=True)
+            return "dropped"
+        entry["next_due"] = self._monotonic() + self.interval
+        self._persist()
+        return "failed"
+
+    async def poll_due(self) -> list[dict]:
+        """Poll every chat whose due time has arrived, staggered
+        by self.stagger between individual polls. Returns one
+        {account, chat_id, outcome} per poll, in poll order."""
+        now = self._monotonic()
+        due = [key for key, entry in self._entries.items()
+               if entry.get("next_due", 0.0) <= now]
+        outcomes: list[dict] = []
+        for index, (label, chat_id) in enumerate(due):
+            if index > 0 and self.stagger > 0:
+                await self._sleep(self.stagger)
+            outcome = await self.poll_entry(label, chat_id)
+            outcomes.append({"account": label, "chat_id": chat_id,
+                             "outcome": outcome})
+        return outcomes
+
+    # -- lifecycle ------------------------------------------------------
+
+    async def start(self) -> bool:
+        """Load the persisted set and start the poll loop.
+        Returns False when disabled or already running. Never
+        raises — a watcher failure must not fail app startup."""
+        if not self.enabled or self._task is not None:
+            return False
+        try:
+            persisted = self._store.load()
+        except Exception as exc:  # noqa: BLE001 - load never raises,
+            print(f"[watcher] load failed: {exc!r}", flush=True)
+            persisted = {}  # but belt-and-braces costs nothing
+        now = self._monotonic()
+        index = 0
+        for label, bucket in persisted.items():
+            for chat_id, saved in bucket.items():
+                key = (label, chat_id)
+                if key in self._entries:
+                    continue
+                self._entries[key] = {
+                    "since": saved.get("since") or self._clock(),
+                    "last_state": saved.get("last_state"),
+                    "polls": saved.get("polls", 0),
+                    "failures": saved.get("failures", 0),
+                    # Resume promptly but staggered, not in a burst.
+                    "next_due": now + index * self.stagger,
+                }
+                index += 1
+        self._stop = asyncio.Event()
+        self._task = asyncio.ensure_future(self._run())
+        print(f"[watcher] started (interval={self.interval}s, "
+              f"watching {len(self._entries)} chat(s))", flush=True)
+        return True
+
+    async def stop(self) -> None:
+        """Stop the poll loop cleanly and persist the set."""
+        if self._task is None:
+            return
+        task, self._task = self._task, None
+        if self._stop is not None:
+            self._stop.set()
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            pass
+        self._persist()
+        print("[watcher] stopped", flush=True)
+
+    @property
+    def running(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    async def _run(self) -> None:
+        assert self._stop is not None
+        while not self._stop.is_set():
+            try:
+                await self.poll_due()
+            except Exception as exc:  # noqa: BLE001 - keep watching
+                print(f"[watcher] tick failed: {exc!r}", flush=True)
+            # Sleep until the nearest due time (bounded by the
+            # interval, so a newly added chat is picked up within
+            # one interval even mid-sleep).
+            now = self._monotonic()
+            waits = [entry.get("next_due", now + self.interval) - now
+                     for entry in self._entries.values()]
+            delay = min([self.interval, *waits]) if waits \
+                else self.interval
+            delay = max(0.05, delay)
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                pass
+
+    # -- reporting --------------------------------------------------------
+
+    def status(self) -> dict:
+        """gemini_get_watch payload: enabled/running, the poll
+        interval, and the current watch set (oldest first)."""
+        chats = [
+            {"account": label, "chat_id": chat_id,
+             "watching_since": entry.get("since"),
+             "last_state": entry.get("last_state"),
+             "polls": entry.get("polls", 0)}
+            for (label, chat_id), entry in sorted(
+                self._entries.items(),
+                key=lambda kv: kv[1].get("since", 0.0))
+        ]
+        return {"enabled": self.enabled,
+                "running": self.running,
+                "poll_interval_seconds": self.interval,
+                "chats": chats}
