@@ -45,10 +45,12 @@ MCP client ──HTTPS──▶ Altare Docker App  https://<app>.go.altare.globa
 | `server.py` | FastMCP server, bearer auth, tool definitions, token-gated noVNC HTTP/WebSocket layer |
 | `gemini_driver.py` | Playwright automation of gemini.google.com; all selectors centralised at the top, with calibration status noted per selector; Xvnc (TigerVNC) login-mode management |
 | `jobs_ledger.py` | On-disk jobs ledger (`/data/jobs.json`): per-account send/state history with atomic-ish writes and corruption tolerance |
-| `approvals_log.py` | On-disk approvals log (`/data/approvals.json`): every auto-approved dialog (account, chat, button, dialog text, matched action words, time), same write/corruption rules as the jobs ledger |
-| `disk_tools.py` | Data-folder disk tooling: read-only usage attribution (per top-level entry, per profile) and the whitelist-only Chrome cache cleanup behind `server_disk_usage` / `server_cleanup_caches` |
+| `approvals_log.py` | On-disk approvals log (`/data/approvals.json`): every approved dialog — auto (actor `auto`) and manual via `gemini_approve` (actor `manual`, with the approval id) — same write/corruption rules as the jobs ledger |
+| `pending_approvals.py` | On-disk pending-approvals store (`/data/pending_approvals.json`): dialogs the auto-approver surfaced but did NOT click, queued for human review via `gemini_get_pending_approvals` / `gemini_approve` |
+| `disk_tools.py` | Data-folder disk tooling: read-only usage attribution (per top-level entry, per profile), the whitelist-only Chrome cache cleanup behind `server_disk_usage` / `server_cleanup_caches`, and the cgroup PID/memory reader behind `gemini_health`'s `resources` |
 | `watcher.py` | Resident chat watcher: background poll loop + persisted watch set (`/data/watch.json`) behind `gemini_get_watch` — see "Resident watcher" below |
 | `supervision.py` | Pure supervision logic (no browser imports): the error taxonomy, `task_state` computation, snapshot diffing for `gemini_wait_event` / `gemini_get_delta`, delta cursors, send fingerprints — see "Supervision" below |
+| `session_activity.py` | MCP client-session activity tracker (activity-based session-end detection for the watcher's zombie sweep — FastMCP exposes no per-session close callback) |
 | `Dockerfile` | Playwright Python base image + TigerVNC Xvnc; copies the vendored noVNC client from `novnc/` |
 | `research.md` | Altare / FastMCP / ChatGPT-connector research with sources |
 
@@ -73,11 +75,13 @@ Every tool below takes an optional `account` label (default
 `gemini_get_models(account)`, `gemini_get_limits(account)`,
 `gemini_batch_send(items)`, `gemini_wait_any(targets, timeout_seconds)`,
 `gemini_batch_get_state(targets)`, `gemini_get_agents(account, chat_id)`,
-`gemini_get_approvals(account?, chat_id?)`, `gemini_get_watch()`,
+`gemini_get_approvals(account?, chat_id?)`,
+`gemini_get_pending_approvals(account?, chat_id?)`,
+`gemini_approve(approval_id)`, `gemini_get_watch()`,
 `server_disk_usage()`, `server_cleanup_caches()`,
 `gemini_batch_status(targets)`, `gemini_wait_event(targets, events?, timeout_seconds)`,
 `gemini_get_delta(account, chat_id)`, `gemini_get_model(account, chat_id?)`
-(35 tools).
+(37 tools).
 
 On an existing chat, `gemini_get_state` (and `gemini_switch_chat`)
 waits for the conversation to finish rendering before reporting —
@@ -92,7 +96,10 @@ extracting.
 
 `browser_status()` keeps its historical shape — the top-level fields
 describe the **default** account — and adds an `accounts` map with a
-status snapshot per known account. `accounts_overview()` is the
+status snapshot per known account, plus `zombies_swept_total`: the
+cumulative count of orphaned Chrome processes the zombie sweep has
+killed since the server started (see "Zombie Chrome processes &
+launch retries"). `accounts_overview()` is the
 cross-account dashboard: one call returns, for every known account,
 `{account, browser, logged_in, open_chats: [{chat_id, state}]}` so a
 client can see which accounts are logged in and which chats have
@@ -118,7 +125,14 @@ browser_crash / generating / usage_limit / disk_full / unknown`
 `disk_full` is the server-level class — the data filesystem at
 ≥ 95% used — and overrides only the soft `ok`/`generating`/
 `unknown` classes). The result also carries `error_kind` from the
-shared error taxonomy (see "Supervision").
+shared error taxonomy (see "Supervision"), and `resources`: the
+container's cgroup readings `{pids_current, pids_max,
+memory_current_bytes, memory_max_bytes, pids_used_pct}` (cgroup v2,
+with v1 fallbacks; missing files read as `null`, an unlimited limit
+reads as the string `"max"`) — so whether a launch failure is a
+PID-budget problem (zombie Chrome processes piling up against
+`pids.max`) or a memory problem is answerable from data, whatever
+the health classification.
 `gemini_retry(account, chat_id?)` re-sends the last failed send
 for a chat — but first checks the chat's visible user messages:
 if the prompt already appears there, it does NOT resend
@@ -142,11 +156,19 @@ finished generation (and any approval clicked on the way) is on
 record even if no client ever asks again. The set persists at
 `WATCH_FILE` (default `/data/watch.json`), so a restart/redeploy
 resumes watching the same chats; a chat whose polls fail 10 times
-in a row is dropped and the drop is logged. Polls take the
+in a row is dropped and the drop is logged. Capacity and launch
+failures are NOT failures for this bound: a poll that cannot run
+because the strict browser cap refused the relaunch
+(`browser_capacity_reached`), the browser crashed, or the launch
+hit `pthread_create` thread exhaustion is a skip — the chat waits
+for a better tick and is never dropped for container-full reasons.
+Polls take the
 driver's operation lock non-blockingly — a chat whose account is
 mid-send or mid-login-handover is skipped that tick, never raced —
 and a down browser is relaunched through the driver's normal
-start path, so the `MAX_BROWSERS` cap applies unchanged. The
+start path, so the `MAX_BROWSERS` cap applies unchanged (strictly:
+a watcher relaunch can be refused by the cap, and per the rule
+above that costs the chat nothing). The
 watcher never sends prompts and never clicks anything beyond the
 auto-approve path inside the state pass. `gemini_get_watch()`
 reports `{enabled, running, poll_interval_seconds, chats}`.
@@ -217,6 +239,35 @@ surface as `pending_dialog` (with reason
 first-cut and uncalibrated against a live approval card; the
 classification rules above are the real gate.
 
+**Manual approval (human in the loop).** A dialog the
+auto-approver surfaces but does NOT click is not lost: every
+state pass (`gemini_get_state`, watcher polls, send observation)
+records it in the pending-approvals store at `PENDING_FILE`
+(default `/data/pending_approvals.json`) — `{id, account,
+chat_id, dialog_text (≤300 chars), button_labels, reason,
+first_seen, last_seen, status}` — where the id is a stable hash
+of account + chat + dialog text, so re-observing the same dialog
+refreshes `last_seen` instead of duplicating it. When a later
+pass on that chat finds no pending dialog, the chat's open
+entries are marked `gone` (approved in the UI, dismissed, or the
+generation moved on). `gemini_get_pending_approvals(account?,
+chat_id?)` lists the currently pending entries (with `age_seconds`)
+straight from the store — no browser is launched; presence is as
+of each entry's `last_seen`. `gemini_approve(approval_id)` is the
+human's click: it opens that chat on that account, re-scans, and
+— only if a dialog matching the recorded one is still present —
+clicks its approve button, logs the click in the same approvals
+log with `actor: "manual"` (auto clicks carry `actor: "auto"`)
+and the approval id, and marks the entry approved. The HARD
+exclusions bind manual approval too: on an auth page, with a
+password/OTP field present, or for payment / account-consent /
+destructive dialogs, `gemini_approve` clicks nothing and returns
+`error_kind: "hard_excluded"` with the reason. If the dialog is
+no longer there it returns `{approved: false, reason:
+"dialog_gone"}` and marks the entry gone; if the chat cannot be
+opened, the taxonomy `error_kind` is returned and the entry stays
+pending for a later attempt.
+
 ### File transfer
 
 `gemini_upload_file` accepts either a server-side `path` under
@@ -270,6 +321,51 @@ sweeps any pre-existing `core.*` dumps from the container home
 at boot (the 16.79 GiB over-limit reading later on 2026-12-08
 was 43 Chrome core dumps in the home dir, deleted by hand;
 they cannot regrow now).
+
+### Zombie Chrome processes & launch retries
+
+A crashed or timed-out Chrome launch can leave its processes
+behind — a defunct main process, orphaned renderers — still
+counting against the container's thread/PID budget. Enough of
+them and every later launch dies with `pthread_create: Resource
+temporarily unavailable` (SIGTRAP), the failure that took the
+fleet down repeatedly on 2026-12-08. The zombie sweep reclaims
+them: a Chrome process whose `--user-data-dir` is exactly one of
+this server's profile dirs while that account's driver has **no
+live browser** is an orphan by construction (the profiles are
+exclusively ours) and is terminated (SIGTERM, grace, SIGKILL —
+the login handover's sweep pattern, generalised); the profile's
+stale singleton locks are dropped once no live Chrome remains.
+A running browser's processes, a mid-launch browser's, and the
+login-handover browser's are **never** touched — when in doubt,
+nothing is killed. Each sweep that kills logs one line
+(`[zombie-sweep] killed N process(es) for <account>`), and
+`browser_status` reports the cumulative `zombies_swept_total`.
+The sweep runs:
+
+- inside `start()`, before a launch, when the previous launch
+  for that profile crashed or failed;
+- inside the launch retry below, before every retry;
+- periodically from the resident watcher (every 15 ticks);
+- when the **last MCP client session ends**. FastMCP's
+  streamable-HTTP stack exposes no per-session close callback,
+  so this trigger is activity-based (see `session_activity.py`):
+  the auth middleware observes `mcp-session-id` headers
+  (initialize registers a session, DELETE ends one, 600 s of
+  inactivity expires one) and the watcher sweeps when the active
+  count drops to zero. It is an honest equivalent, not a real
+  hook — and it only ever kills orphans, so the watcher keeps
+  watching its chats after clients disconnect.
+
+Launch retries: a launch that fails with the thread-exhaustion
+signature (`pthread_create` / `Resource temporarily
+unavailable` in the error text) is retried with exponential
+backoff — sweep, wait 5 s → 15 s → 45 s, up to 3 retries — and a
+launch that succeeds after a retry is flagged
+`launch_retried: true` in the launching call's result. The
+strict cap's `browser_capacity_reached` refusal and all other
+launch errors are NOT retried: they are clean answers, not
+transient resource pressure.
 
 ### Models, limits, batch, agents
 
@@ -358,7 +454,12 @@ from its Task-mode agents:
   polls instead of reporting the model unverified.
 - **Error taxonomy** — one `error_kind` enum across results:
   `ok, usage_limit, logged_out, browser_down, browser_crash,
-  disk_full, network, model_unverified, login_required, unknown`.
+  browser_capacity_reached, disk_full, network,
+  model_unverified, login_required, unknown`.
+  `browser_capacity_reached` is the strict browser cap's refusal
+  (see "Multiple Google accounts"): the cap was full and no
+  running browser was evictable, so the launch did not happen —
+  a clean, retryable-later answer, distinct from a crash.
   `gemini_health` is aligned to it (above); per-target results
   carry `error_kind` instead of bare exceptions where feasible.
 - **Double-post guard** — every successful send records a
@@ -380,12 +481,13 @@ from its Task-mode agents:
 | `ACCOUNTS_DIR` | no | `/data/profiles` | Base dir for per-account profiles: account `<label>` lives at `ACCOUNTS_DIR/<label>` (the default account uses it only once `ACCOUNTS_DIR/default` exists — until then it resolves to `PROFILE_DIR`). **Must be inside the data folder.** |
 | `UPLOAD_DIR` | no | `/data/files` | Only files under here can be attached via `gemini_upload_file`; content uploads are written here and downloads land here too. |
 | `JOBS_FILE` | no | `/data/jobs.json` | Jobs ledger path (send/state history per account+chat). **Must be inside the data folder** to survive redeploys. |
-| `APPROVALS_FILE` | no | `/data/approvals.json` | Approvals log path — every auto-approved dialog is recorded here (see `gemini_get_approvals`). **Must be inside the data folder** to survive redeploys. |
+| `APPROVALS_FILE` | no | `/data/approvals.json` | Approvals log path — every approved dialog (auto and manual) is recorded here (see `gemini_get_approvals`). **Must be inside the data folder** to survive redeploys. |
+| `PENDING_FILE` | no | `/data/pending_approvals.json` | Pending-approvals store path — dialogs surfaced but not auto-clicked, queued for `gemini_approve` (see "Manual approval"). **Must be inside the data folder** to survive redeploys. |
 | `WATCHER` | no | `1` | `1` = the resident chat watcher runs (see "Resident watcher"): chats observed generating are polled to completion in-server. `0` disables it entirely. |
 | `WATCH_FILE` | no | `/data/watch.json` | Watch-set path for the resident watcher. **Must be inside the data folder** to survive redeploys. |
 | `DATA_DIR` | no | (parent of `PROFILE_DIR`) | The data folder the disk tools (`server_disk_usage` / `server_cleanup_caches`) report on. Defaults to the common parent of `PROFILE_DIR` / `ACCOUNTS_DIR`, i.e. `/data`; set it only for non-standard layouts. |
 | `AUTO_APPROVE` | no | `1` | `1` = the driver clicks Gemini in-app approval prompts itself (strict scope — never auth pages, credential inputs, payment/consent/destructive dialogs; those surface as `pending_dialog`). `0` disables clicking; detection and `pending_dialog` reporting still work. |
-| `MAX_BROWSERS` | no | `2` | Cap on simultaneously running account browsers. Before a launch that would exceed the cap, the least-recently-used **idle** browsers are closed (a browser in login mode or with a generating chat is never closed; if all are busy the launch proceeds with a `browser_cap_warning`). Profiles on disk are unlimited — only *running* browsers are capped. Tool results report closures as `closed_idle_browsers`. |
+| `MAX_BROWSERS` | no | `2` | STRICT cap on simultaneously running account browsers. Before a launch that would exceed the cap, the least-recently-used **idle** browsers are closed (idle = every open chat provably finished — no generating parent, no running sub-agent, no pending approval dialog — and not in login mode; anything unverifiable counts as busy). If NO running browser is evictable, the launch is REFUSED with `error_kind: browser_capacity_reached` — it never launches into a full house anymore. Cap check + launch are serialised under one registry lock, so concurrent launches cannot overshoot together. Profiles on disk are unlimited — only *running* browsers are capped. Tool results report closures as `closed_idle_browsers` and thread-exhaustion retries as `launch_retried`. |
 | `PORT` | no | `8000` | Listen port (Altare injects its own for Docker Apps). |
 | `HEADLESS` | no | `1` | `0` = headed mode for the login handover (with noVNC, below). |
 | `BROWSER_CHANNEL` | no | `chrome` | Browser binary: real Google Chrome (installed in the image) — Google sign-in blocks Playwright's bundled Chromium. `chromium` = bundled Chromium fallback. One profile must never mix the two. |
@@ -501,22 +603,30 @@ selectable per tool call via the `account` parameter:
   roughly 0.5–1 GiB. `accounts_overview()` and `browser_status()`
   never launch a browser just to report state, and restarting the
   app releases all browsers (profiles/logins persist on disk).
-- **Concurrent-browser cap (`MAX_BROWSERS`, default 2).** The
-  number of accounts (profiles) on disk is unlimited, but only
+- **Concurrent-browser cap (`MAX_BROWSERS`, default 2) — STRICT.**
+  The number of accounts (profiles) on disk is unlimited, but only
   ~2 browsers can *run* at once in 4 GiB — a third concurrent
   Chrome died live with `pthread_create: Resource temporarily
   unavailable`. Before any launch (a tool's headless launch, or
   `browser_login_start`'s headed one) that would exceed the cap,
   the registry closes the least-recently-used **idle** browsers
-  until there is room. Idle means: not in login mode and no chat
-  generating — busy browsers are never closed, and if every other
-  browser is busy the launch proceeds anyway with a
-  `browser_cap_warning` in the result (never a deadlock or a
-  refusal). Closures are reported as `closed_idle_browsers` in the
-  launching call's result; a closed account's profile and login
-  persist on disk and it relaunches lazily on its next use. So the
-  practical ceiling is: unlimited logged-in accounts stored, ~2
-  browsers actually running at any moment.
+  until there is room. Idle is strict: not in login mode, every
+  open chat provably finished (parent not generating AND no
+  Task-mode sub-agent still running — a finished parent with
+  running children is busy), no approval dialog pending on any
+  open chat, and nothing unverifiable (a chat whose state cannot
+  be read counts as busy). If every other browser is busy, the
+  launch is **refused**: the calling tool returns
+  `error_kind: browser_capacity_reached` and nothing launches —
+  the previous proceed-anyway behaviour is what produced the
+  thread-exhaustion crashes. Cap check and launch are serialised
+  under one registry-wide lock, so two concurrent launches
+  cannot both pass the check. Closures are reported as
+  `closed_idle_browsers` in the launching call's result; a closed
+  account's profile and login persist on disk and it relaunches
+  lazily on its next use. So the practical ceiling is: unlimited
+  logged-in accounts stored, ~2 browsers actually running at any
+  moment.
 
 ## Connecting from ChatGPT
 
@@ -570,5 +680,5 @@ the URL.
 
 ## Local syntax check
 
-`python3 -m py_compile server.py gemini_driver.py disk_tools.py watcher.py` — no server/browser is
+`python3 -m py_compile server.py gemini_driver.py disk_tools.py watcher.py supervision.py pending_approvals.py session_activity.py` — no server/browser is
 started by design in this repo's checks.
