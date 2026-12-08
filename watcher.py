@@ -41,6 +41,20 @@ Behaviour:
     skipped this tick (not a failure) instead of racing it.
   - The watcher NEVER sends prompts and never clicks anything
     beyond the auto-approve path inside the state pass.
+  - Capacity/crash protection: a poll whose state pass fails
+    because the browser could not launch — the strict cap's
+    browser_capacity_reached refusal, a browser crash, or a
+    pthread_create thread-exhaustion error — is a SKIP, not a
+    failure: it does not count toward the drop bound. A watched
+    chat is never dropped because the container was full.
+  - Zombie sweep: every SWEEP_EVERY_TICKS ticks the loop runs
+    the injected sweep_hook (the registry's orphan-Chrome sweep)
+    — and also immediately when the injected session_check
+    reports that the last active MCP client session just ended
+    (see session_activity.py). The sweep only ever kills
+    ORPHANED Chrome processes; running browsers — including the
+    ones this watcher is watching — are never touched, so
+    watching continues undisturbed after clients disconnect.
 
 Honest scope note: the watcher only watches chats this server has
 seen send/generate. A chat created entirely outside this server
@@ -57,6 +71,8 @@ import threading
 import time
 import zlib
 
+from supervision import error_kind_for_exception
+
 WATCH_VERSION = 1
 # Poll cadence: how often a watched chat is re-checked. 20s keeps
 # completion latency low without hammering the Gemini UI; the
@@ -69,6 +85,42 @@ STAGGER_SECONDS = 2.0
 # Consecutive failed polls (exception or non-generating/
 # non-finished state) after which a chat is dropped from the set.
 MAX_CONSECUTIVE_FAILURES = 10
+# Zombie-sweep cadence: the poll loop runs the sweep hook every
+# this many ticks (a tick is at most POLL_INTERVAL_SECONDS, so
+# the default is roughly every five minutes).
+SWEEP_EVERY_TICKS = 15
+
+# Error kinds that mean "the browser could not launch this
+# tick" — a full container (strict cap refusal) or a crashed /
+# thread-exhausted launch. Polls failing this way are skips,
+# never failures: capacity and PID exhaustion are environmental,
+# and the chat may well proceed on the next tick.
+_LAUNCH_SKIP_KINDS = ("browser_capacity_reached", "browser_crash")
+_THREAD_EXHAUSTION_MARKERS = ("pthread_create",
+                              "resource temporarily unavailable")
+
+
+def _launch_skip_reason(exc: BaseException | None = None,
+                        error_kind: str | None = None) -> str | None:
+    """Why a failed poll is a launch skip rather than a failure:
+    "capacity" / "launch_failure", or None when the failure is a
+    real one that counts toward the drop bound. Classifies an
+    exception (via the shared taxonomy + the thread-exhaustion
+    signature) or an already-classified error_kind from a state
+    result."""
+    kind = error_kind
+    if exc is not None:
+        kind = error_kind_for_exception(exc)
+        if kind not in _LAUNCH_SKIP_KINDS:
+            message = str(exc).lower()
+            if any(marker in message
+                   for marker in _THREAD_EXHAUSTION_MARKERS):
+                return "launch_failure"
+    if kind == "browser_capacity_reached":
+        return "capacity"
+    if kind == "browser_crash":
+        return "launch_failure"
+    return None
 
 
 def parse_watcher_enabled(raw: str | None) -> bool:
@@ -160,13 +212,20 @@ class ChatWatcher:
                   layer's pass (driver get_state + jobs-ledger
                   recording). It relaunches a down browser through
                   the driver's normal start path.
-    """
+      sweep_hook  optional async callable() -> sweep report:
+                  the registry's orphan-Chrome sweep, run
+                  periodically and when the last client session
+                  ends (session_check, an optional sync callable
+                  returning True once per drop-to-zero)."""
 
     def __init__(self, store: WatchStore, driver_for, state_pass,
                  *, enabled: bool = True,
                  interval: float = POLL_INTERVAL_SECONDS,
                  stagger: float = STAGGER_SECONDS,
                  max_failures: int = MAX_CONSECUTIVE_FAILURES,
+                 sweep_hook=None,
+                 sweep_every_ticks: int = SWEEP_EVERY_TICKS,
+                 session_check=None,
                  clock=time.time, monotonic=time.monotonic,
                  sleep=asyncio.sleep) -> None:
         self._store = store
@@ -176,6 +235,15 @@ class ChatWatcher:
         self.interval = float(interval)
         self.stagger = float(stagger)
         self.max_failures = int(max_failures)
+        # Optional zombie-sweep wiring: sweep_hook is an async
+        # callable() -> sweep report (the registry's orphan
+        # sweep); it runs every sweep_every_ticks ticks and when
+        # session_check (a sync callable() -> bool, consuming)
+        # reports the last MCP client session just ended.
+        self._sweep_hook = sweep_hook
+        self._sweep_every = max(1, int(sweep_every_ticks))
+        self._session_check = session_check
+        self._tick_count = 0
         self._clock = clock
         self._monotonic = monotonic
         self._sleep = sleep
@@ -264,6 +332,9 @@ class ChatWatcher:
             async with lock:
                 result = await self._state_pass(label, chat_id)
         except Exception as exc:  # noqa: BLE001 - counts as a failure
+            skip = _launch_skip_reason(exc=exc)
+            if skip is not None:
+                return self._note_skip(key, entry, skip)
             return self._note_failure(key, entry, f"pass: {exc!r}")
         state = (result or {}).get("state")
         entry["polls"] = entry.get("polls", 0) + 1
@@ -281,8 +352,22 @@ class ChatWatcher:
             entry["next_due"] = self._monotonic() + self.interval
             self._persist()
             return "generating"
+        skip = _launch_skip_reason(
+            error_kind=(result or {}).get("error_kind"))
+        if skip is not None:
+            return self._note_skip(key, entry, skip)
         return self._note_failure(
             key, entry, f"state {state!r}")
+
+    def _note_skip(self, key, entry, why: str) -> str:
+        """A poll that could not run for environmental reasons
+        (browser capacity reached, launch crashed / thread-
+        exhausted): reschedule without counting a failure and
+        without counting the poll — like the busy-lock skip, the
+        chat simply waits for a better tick. Returns the outcome
+        name ("skipped_capacity" / "skipped_launch_failure")."""
+        entry["next_due"] = self._monotonic() + self.interval
+        return f"skipped_{why}"
 
     def _note_failure(self, key, entry, why: str) -> str:
         entry["failures"] = entry.get("failures", 0) + 1
@@ -368,13 +453,47 @@ class ChatWatcher:
     def running(self) -> bool:
         return self._task is not None and not self._task.done()
 
+    async def _run_sweep(self, why: str) -> None:
+        """Run the injected zombie-sweep hook once. Never raises:
+        a failed sweep is logged and the loop carries on."""
+        if self._sweep_hook is None:
+            return
+        try:
+            report = await self._sweep_hook()
+        except Exception as exc:  # noqa: BLE001 - keep watching
+            print(f"[watcher] zombie sweep ({why}) failed: "
+                  f"{exc!r}", flush=True)
+            return
+        total = (report or {}).get("total", 0)
+        if total:
+            print(f"[watcher] zombie sweep ({why}): killed "
+                  f"{total} orphan process(es)", flush=True)
+
     async def _run(self) -> None:
         assert self._stop is not None
         while not self._stop.is_set():
+            self._tick_count += 1
             try:
                 await self.poll_due()
             except Exception as exc:  # noqa: BLE001 - keep watching
                 print(f"[watcher] tick failed: {exc!r}", flush=True)
+            # Zombie sweep triggers: the last MCP client session
+            # ending (session_check consumes the transition), and
+            # the periodic cadence. Both run the SAME orphan-only
+            # sweep — running browsers are never touched, so
+            # watched chats keep being watched.
+            if self._session_check is not None:
+                try:
+                    sessions_ended = bool(self._session_check())
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[watcher] session check failed: "
+                          f"{exc!r}", flush=True)
+                    sessions_ended = False
+                if sessions_ended:
+                    await self._run_sweep("session-end")
+            if self._sweep_hook is not None \
+                    and self._tick_count % self._sweep_every == 0:
+                await self._run_sweep("periodic")
             # Sleep until the nearest due time (bounded by the
             # interval, so a newly added chat is picked up within
             # one interval even mid-sleep).
