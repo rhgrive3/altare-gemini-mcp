@@ -137,6 +137,76 @@ USAGE_LIMIT_MARKERS = (
     "利用上限に達し",
     "使用上限に達し",
 )
+# ---------------------------------------------------------------------------
+# Auto-approval of Gemini in-app approval prompts (AUTO_APPROVE).
+#
+# While a chat generates, Gemini (especially Task mode) can stop
+# and ask for approval — run this command? use this tool? — with an
+# inline card or modal carrying an approve button. Left alone, the
+# generation just waits. When AUTO_APPROVE is on (the default),
+# the driver clicks such buttons itself: get_state() and the
+# post-send observation in send_prompt() scan the page with
+# _DIALOGS_JS, _classify_dialog() decides from the gathered facts,
+# and every click is recorded in the approvals log (see
+# approvals_log.py) and reported in the tool result.
+#
+# The safety shape is deliberately narrow:
+#   - The button's visible text must EXACTLY match one of
+#     APPROVE_BUTTON_TEXTS (normalised) — "許可しない" (don't
+#     allow) can never match "許可", a "Continue" link in prose
+#     is not a button in a dialog, and so on.
+#   - The button must sit inside a visible confirmation container
+#     (dialog / modal / approval card) whose text reads like a
+#     permission/confirmation REQUEST (APPROVAL_REQUEST_CUES).
+#   - HARD EXCLUSIONS always win and are surfaced as
+#     pending_dialog instead of being clicked: auth pages
+#     (accounts.google.com), any page showing a password/OTP
+#     input, payment/purchase wording, Google-account consent
+#     wording, destructive wording. When in doubt: no click.
+# The container selectors are UNVERIFIED against the live DOM
+# (the approval-card markup has not been calibrated yet); the
+# classifier + cue requirement are the real gate, and a scan that
+# finds nothing plausible is a silent no-op.
+APPROVE_BUTTON_TEXTS = (
+    "許可する", "許可", "Allow", "Approve",
+    "続行する", "Continue", "はい", "Yes", "実行", "Run",
+)
+_APPROVE_BUTTON_SET = frozenset(
+    text.casefold() for text in APPROVE_BUTTON_TEXTS)
+# A container reads like a permission/confirmation request when
+# its text carries at least one of these cues (EN matched
+# case-insensitively; the question marks count because a request
+# is phrased as a question in both languages).
+APPROVAL_REQUEST_CUES = (
+    "許可", "しますか", "してよい", "よろしい", "確認", "ますか",
+    "allow", "permission", "approve", "approval", "confirm",
+    "would you like", "?", "？",
+)
+# Payment/purchase wording — never auto-approved (spec list:
+# 購入, 支払い, Pay, Buy, ¥, $, checkout). The symbol/Japanese
+# markers are plain substrings; the English words are matched on
+# word boundaries so unrelated words containing them as letters
+# don't trip the block.
+PAYMENT_TEXT_MARKERS = ("購入", "支払い", "お支払い", "¥", "$")
+PAYMENT_WORD_RE = re.compile(r"\b(pay|buy|checkout|payment|purchase)\b")
+# Google-account third-party consent wording — full-page scope
+# grants are the user's decision, never the driver's.
+CONSENT_MARKERS = (
+    "access to your google account",
+    "アカウントへのアクセス",
+    "へのアクセスを許可",
+    "grant access",
+)
+# Destructive-action wording (spec list: 削除, Delete account,
+# アカウントを削除 — the bare 削除 covers the Japanese forms).
+DESTRUCTIVE_MARKERS = (
+    "削除",
+    "delete account", "delete your account", "delete this account",
+)
+# Chained approvals (approve -> next step asks again) are followed
+# within one scan pass, but only this far — a page that keeps
+# minting dialogs is surfaced, not clicked forever.
+MAX_AUTO_CLICKS_PER_PASS = 3
 # Task-mode agent/step monitoring (get_agents). The Task UI shows
 # its internal work as step entries, but their exact DOM has NOT
 # been calibrated against a live running Task chat yet, so the
@@ -252,6 +322,18 @@ def parse_max_browsers(raw: str | None) -> int:
     except (TypeError, ValueError):
         return 2
     return max(1, value)
+
+
+def parse_auto_approve(raw: str | None) -> bool:
+    """AUTO_APPROVE env value -> bool.
+
+    Default ON (the user asked for unattended approval of Gemini's
+    in-app prompts); only an explicit 0/false/no/off disables
+    clicking. Detection still runs when disabled — dialogs are
+    surfaced as pending_dialog, never clicked."""
+    if raw is None:
+        return True
+    return str(raw).strip().lower() not in ("0", "false", "no", "off")
 
 
 def discover_account_labels(accounts_dir: str) -> list[str]:
@@ -380,6 +462,70 @@ _RESPONSES_JS = """() => {
     n => !nodes.some(m => m !== n && m.contains(n)));
   return nodes.filter(isVisible)
               .map(n => ((n.innerText || '') + '').trim());
+}"""
+
+
+# JS used by the auto-approve scan (_auto_approve_pass): gather
+# the facts _classify_dialog() decides from. Finds visible
+# confirmation containers (dialogs / modals / approval cards —
+# innermost only, so a wrapper around the real dialog is not
+# itself scanned), and inside each, its visible buttons. Every
+# button is tagged data-gemini-approve-btn="<container>:<button>"
+# so the driver can click exactly the button the classifier
+# picked; stale tags from an earlier scan are cleared first, so a
+# tag can never outlive the DOM it described. Also reports
+# page-level credential inputs (a visible password or one-time
+# code field anywhere blocks all clicking). Facts only — the
+# decision lives in Python so it is unit-testable.
+_DIALOGS_JS = """() => {
+  const isVisible = (el) => {
+    const r = el.getBoundingClientRect();
+    if (!r || r.width === 0 || r.height === 0) return false;
+    const s = window.getComputedStyle(el);
+    return s.display !== 'none' && s.visibility !== 'hidden';
+  };
+  for (const el of document.querySelectorAll(
+      '[data-gemini-approve-btn]'))
+    el.removeAttribute('data-gemini-approve-btn');
+  const facts = {has_password_input: false, has_otp_input: false,
+                 containers: []};
+  for (const input of document.querySelectorAll('input')) {
+    if (!isVisible(input)) continue;
+    if (input.type === 'password') facts.has_password_input = true;
+    if ((input.getAttribute('autocomplete') || '') ===
+        'one-time-code') facts.has_otp_input = true;
+  }
+  const containerSel = '[role="dialog"], [role="alertdialog"], ' +
+    'mat-dialog-container, .mat-mdc-dialog-container, ' +
+    '[class*="dialog"], [class*="modal"], [class*="approval"], ' +
+    '[class*="permission"], [class*="confirm"]';
+  let containers = [];
+  try {
+    containers = Array.from(document.querySelectorAll(containerSel));
+  } catch (e) { containers = []; }
+  containers = containers.filter(isVisible);
+  containers = containers.filter(
+    n => !containers.some(m => m !== n && n.contains(m)));
+  for (const el of containers.slice(0, 5)) {
+    const ci = facts.containers.length;
+    const buttons = [];
+    const btnEls = el.querySelectorAll(
+      'button, [role="button"], a[role="button"]');
+    for (const btn of btnEls) {
+      if (!isVisible(btn)) continue;
+      const text = ((btn.innerText ||
+                     btn.getAttribute('aria-label') || '') + '')
+        .trim();
+      btn.setAttribute('data-gemini-approve-btn',
+                       ci + ':' + buttons.length);
+      buttons.push({text: text.slice(0, 80)});
+    }
+    facts.containers.push({
+      text: ((el.innerText || '') + '').trim().slice(0, 2000),
+      buttons,
+    });
+  }
+  return facts;
 }"""
 
 
@@ -729,7 +875,9 @@ class GeminiDriver:
     VNC_LOG_PATH = "/tmp/xvnc-100.log"
 
     def __init__(self, profile_dir: str, headless: bool = True,
-                 browser_channel: str | None = None) -> None:
+                 browser_channel: str | None = None,
+                 auto_approve: bool | None = None,
+                 approvals_log=None) -> None:
         self.profile_dir = profile_dir
         self.headless = headless  # base mode (env HEADLESS)
         # Browser binary: real Google Chrome by default. Google's
@@ -762,6 +910,19 @@ class GeminiDriver:
         # report is kept for consume_launch_report().
         self.launch_guard = None
         self._launch_report: dict | None = None
+        # Auto-approval of in-app approval prompts (see the
+        # constants block): enabled unless AUTO_APPROVE opts out
+        # (a constructor argument wins over the env). Clicks are
+        # appended to the approvals log when one is attached
+        # (DriverRegistry passes the server's) and queued per chat
+        # in _auto_approved_pending until get_state drains them
+        # into its result.
+        if auto_approve is None:
+            auto_approve = parse_auto_approve(
+                os.environ.get("AUTO_APPROVE"))
+        self.auto_approve = bool(auto_approve)
+        self._approvals_log = approvals_log
+        self._auto_approved_pending: dict[str, list[dict]] = {}
 
     @property
     def is_running(self) -> bool:
@@ -2111,7 +2272,13 @@ class GeminiDriver:
                 cid = await self._current_chat_id(page)
                 if cid:
                     self._chats[cid] = ChatSession(chat_id=cid, page=page)
-                    return {"chat_id": cid, "state": "generating", **notes}
+                    # Post-send observation: watch briefly for an
+                    # approval dialog the new generation opens
+                    # with (Task mode can ask immediately) and
+                    # auto-approve it when allowed.
+                    observed = await self._observe_approvals(page, cid)
+                    return {"chat_id": cid, "state": "generating",
+                            **notes, **observed}
                 await asyncio.sleep(1)
             return {"chat_id": await self._current_chat_id(page),
                     "state": "unknown",
@@ -2139,7 +2306,7 @@ class GeminiDriver:
         except Exception:  # noqa: BLE001 - report empty, not a crash
             replies = []
         latest = replies[-1] if replies else ""
-        return {
+        result = {
             "chat_id": chat_id,
             "state": "generating" if generating else "finished",
             "latest_reply": latest,
@@ -2147,6 +2314,214 @@ class GeminiDriver:
             "response_count": len(replies),
             "url": page.url,
         }
+        # Auto-approval: a chat can be sitting on an approval
+        # dialog instead of generating. Scan for one (clicking it
+        # when AUTO_APPROVE allows), report the clicks made for
+        # this chat since the previous get_state (drained here),
+        # and surface any dialog that must NOT be auto-approved
+        # as pending_dialog. The scan never fails get_state.
+        approval = await self._auto_approve_pass(page, chat_id)
+        result["auto_approved"] = self._drain_auto_approved(chat_id)
+        if approval["pending_dialog"] is not None:
+            result["pending_dialog"] = approval["pending_dialog"]
+        return result
+
+    # -- auto-approval of in-app approval prompts ---------------------
+
+    @staticmethod
+    def _classify_dialog(facts: dict | None) -> dict:
+        """Map _DIALOGS_JS facts (+ the page URL) to a decision:
+        {"decision": "approve"|"blocked"|"none", "reason",
+        "button_text", "dialog_text", "container_index",
+        "button_index"}. Pure — fixture-tested.
+
+        Precedence is safety-first: an auth page beats everything;
+        a visible password/OTP input beats everything else; then
+        ANY container tripping a hard exclusion (payment /
+        account-consent / destructive wording) blocks the whole
+        page — an approvable dialog elsewhere does not rescue it.
+        Only then may a container approve: its text must read like
+        a permission/confirmation request (APPROVAL_REQUEST_CUES)
+        and one of its buttons must EXACTLY match an
+        APPROVE_BUTTON_TEXTS entry (whitespace-normalised,
+        case-insensitive for Latin)."""
+        none = {"decision": "none", "reason": None,
+                "button_text": None, "dialog_text": None,
+                "container_index": None, "button_index": None}
+        if not facts:
+            return none
+        url = str(facts.get("url") or "")
+        if "accounts.google.com" in url or "ServiceLogin" in url \
+                or "/signin" in url:
+            return {**none, "decision": "blocked",
+                    "reason": "auth_page"}
+        if facts.get("has_password_input") \
+                or facts.get("has_otp_input"):
+            return {**none, "decision": "blocked",
+                    "reason": "credential_input"}
+        first_approve = None
+        for ci, container in enumerate(facts.get("containers")
+                                       or []):
+            text = " ".join(
+                str(container.get("text") or "").split())
+            lowered = text.lower()
+            reason = None
+            if any(marker in text
+                   for marker in PAYMENT_TEXT_MARKERS) \
+                    or PAYMENT_WORD_RE.search(lowered):
+                reason = "payment"
+            elif any(marker in lowered or marker in text
+                     for marker in CONSENT_MARKERS):
+                reason = "account_consent"
+            elif any(marker in lowered or marker in text
+                     for marker in DESTRUCTIVE_MARKERS):
+                reason = "destructive"
+            if reason is not None:
+                return {**none, "decision": "blocked",
+                        "reason": reason,
+                        "dialog_text": text[:300]}
+            if first_approve is not None:
+                continue
+            if not any(cue in lowered or cue in text
+                       for cue in APPROVAL_REQUEST_CUES):
+                continue
+            for bi, button in enumerate(container.get("buttons")
+                                        or []):
+                btext = " ".join(
+                    str(button.get("text") or "").split())
+                if btext and btext.casefold() in \
+                        _APPROVE_BUTTON_SET:
+                    first_approve = {
+                        **none, "decision": "approve",
+                        "button_text": btext,
+                        "dialog_text": text[:300],
+                        "container_index": ci, "button_index": bi}
+                    break
+        return first_approve if first_approve is not None else none
+
+    async def _scan_dialogs(self, page: Page) -> dict:
+        """One _DIALOGS_JS pass over the page + classification.
+        An unreadable page classifies as "none" — a failed scan
+        must never break the operation that triggered it."""
+        try:
+            facts = await page.evaluate(_DIALOGS_JS)
+        except Exception:  # noqa: BLE001 - no evidence, no decision
+            return self._classify_dialog(None)
+        if isinstance(facts, dict):
+            facts = {**facts, "url": page.url}
+        return self._classify_dialog(facts)
+
+    async def _click_approval(self, page: Page, chat_id: str,
+                              decision: dict) -> dict | None:
+        """Click the button _classify_dialog picked (located by
+        the data-gemini-approve-btn tag _DIALOGS_JS set), record
+        the click in the approvals log + the per-chat pending
+        list, and return the record. None when the click did not
+        land (stale tag, vanished button) — nothing is recorded
+        for a click that didn't happen."""
+        tag = (f"{decision.get('container_index')}:"
+               f"{decision.get('button_index')}")
+        loc = page.locator(f'[data-gemini-approve-btn="{tag}"]')
+        try:
+            if await loc.count() == 0:
+                return None
+            await loc.first.click(timeout=3_000)
+        except Exception:  # noqa: BLE001 - a failed click is no click
+            return None
+        record = {"account": self.account_label,
+                  "chat_id": chat_id,
+                  "button_text": decision.get("button_text"),
+                  "dialog_text": decision.get("dialog_text"),
+                  "at": time.time()}
+        if self._approvals_log is not None:
+            try:
+                record = self._approvals_log.record(
+                    self.account_label, chat_id,
+                    decision.get("button_text") or "",
+                    decision.get("dialog_text") or "")
+            except Exception:  # noqa: BLE001 - the click still counts
+                pass
+        self._auto_approved_pending.setdefault(chat_id, []) \
+            .append(record)
+        # Let the UI react before any rescan looks at it.
+        await asyncio.sleep(0.5)
+        return record
+
+    async def _auto_approve_pass(self, page: Page,
+                                 chat_id: str) -> dict:
+        """Scan the chat page for approval dialogs and act on the
+        classification:
+          - approve + AUTO_APPROVE on -> click (chained dialogs
+            are followed, up to MAX_AUTO_CLICKS_PER_PASS per pass)
+          - blocked, or approve with AUTO_APPROVE off -> nothing
+            is clicked; the dialog is returned as pending_dialog
+        Returns {"clicked": [records], "pending_dialog": dict |
+        None}. Never raises."""
+        clicked: list[dict] = []
+        pending: dict | None = None
+        try:
+            while True:
+                decision = await self._scan_dialogs(page)
+                kind = decision.get("decision")
+                if kind == "approve" and self.auto_approve \
+                        and len(clicked) < MAX_AUTO_CLICKS_PER_PASS:
+                    record = await self._click_approval(
+                        page, chat_id, decision)
+                    if record is None:
+                        break  # stale tag; don't loop on it
+                    clicked.append(record)
+                    continue
+                if kind == "blocked":
+                    pending = {
+                        "reason": decision.get("reason"),
+                        "dialog_text": decision.get("dialog_text"),
+                        "button_text": decision.get("button_text")}
+                elif kind == "approve":
+                    pending = {
+                        "reason": ("auto_approve_disabled"
+                                   if not self.auto_approve
+                                   else "auto_approve_pass_cap"),
+                        "dialog_text": decision.get("dialog_text"),
+                        "button_text": decision.get("button_text")}
+                break
+        except Exception:  # noqa: BLE001 - never break the caller
+            pass
+        return {"clicked": clicked, "pending_dialog": pending}
+
+    async def _observe_approvals(self, page: Page,
+                                 chat_id: str) -> dict:
+        """Post-send observation for send_prompt: a few approval
+        passes while the response gets going — Task-mode approval
+        cards typically appear seconds into a generation, not at
+        send time. Bounded (3 passes, ~1.2s apart, stops early
+        when the page is no longer generating). Returns the
+        {"auto_approved": [...], "pending_dialog": ...} fields
+        for the send result; the clicks are ALSO queued for the
+        next get_state drain."""
+        clicked: list[dict] = []
+        pending: dict | None = None
+        for attempt in range(3):
+            if attempt:
+                await asyncio.sleep(1.2)
+            passed = await self._auto_approve_pass(page, chat_id)
+            clicked.extend(passed["clicked"])
+            if passed["pending_dialog"] is not None:
+                pending = passed["pending_dialog"]
+                break
+            if not await self._is_generating(page):
+                break
+        out: dict = {}
+        if clicked:
+            out["auto_approved"] = clicked
+        if pending is not None:
+            out["pending_dialog"] = pending
+        return out
+
+    def _drain_auto_approved(self, chat_id: str) -> list[dict]:
+        """Pop the auto-approval records queued for a chat (by
+        send_prompt's observation and earlier get_state scans)
+        since the previous drain."""
+        return self._auto_approved_pending.pop(chat_id, [])
 
     async def stop(self, chat_id: str) -> dict:
         page = await self._page_for(chat_id)
@@ -2271,11 +2646,16 @@ class DriverRegistry:
     def __init__(self, accounts_dir: str, legacy_profile_dir: str,
                  headless: bool = True,
                  browser_channel: str | None = None,
-                 max_browsers: int | None = None) -> None:
+                 max_browsers: int | None = None,
+                 approvals_log=None) -> None:
         self.accounts_dir = accounts_dir
         self.legacy_profile_dir = legacy_profile_dir
         self.headless = headless
         self.browser_channel = browser_channel
+        # Shared approvals log (approvals_log.ApprovalsLog or
+        # None): handed to every created driver so auto-approval
+        # clicks from any account land in the one audit file.
+        self._approvals_log = approvals_log
         if max_browsers is None:
             max_browsers = parse_max_browsers(
                 os.environ.get("MAX_BROWSERS"))
@@ -2322,7 +2702,8 @@ class DriverRegistry:
             driver = GeminiDriver(
                 profile_dir=self.profile_dir_for(label),
                 headless=self.headless,
-                browser_channel=self.browser_channel)
+                browser_channel=self.browser_channel,
+                approvals_log=self._approvals_log)
             driver.account_label = label  # for logs/debugging
             driver.launch_guard = self._enforce_browser_cap
             self._drivers[label] = driver
