@@ -99,7 +99,12 @@ describe the **default** account — and adds an `accounts` map with a
 status snapshot per known account, plus `zombies_swept_total`: the
 cumulative count of orphaned Chrome processes the zombie sweep has
 killed since the server started (see "Zombie Chrome processes &
-launch retries"). `accounts_overview()` is the
+launch retries"). Every account entry also carries `pages` — every
+open tab of that account's context as `{url, region_wall}` — and
+the top level carries a `server` block `{pid, headless,
+tool_count}` (see "Region-restriction wall & fallback page
+selection" for why: two clients can verify they see the same
+server and the same browsers). `accounts_overview()` is the
 cross-account dashboard: one call returns, for every known account,
 `{account, browser, logged_in, open_chats: [{chat_id, state}]}` so a
 client can see which accounts are logged in and which chats have
@@ -120,8 +125,13 @@ corrupt file degrades to an empty ledger, never a crash.
 browsers down); `gemini_get_history(account, chat_id)` returns one
 chat's record. `gemini_health(account)` classifies a live account
 without launching anything: `ok / logged_out / browser_down /
-browser_crash / generating / usage_limit / disk_full / unknown`
+browser_crash / region_restricted / generating / usage_limit /
+disk_full / unknown`
 (usage-limit banners are matched from the page's own text, EN + JP;
+`region_restricted` is Gemini's region wall — the page is up but
+Google refuses service for the server's egress region, and
+`logged_in` stays null there because the wall proves nothing
+about login;
 `disk_full` is the server-level class — the data filesystem at
 ≥ 95% used — and overrides only the soft `ok`/`generating`/
 `unknown` classes). The result also carries `error_kind` from the
@@ -168,7 +178,9 @@ because the strict browser cap refused the relaunch
 (`browser_capacity_reached`), the browser crashed, or the launch
 hit `pthread_create` thread exhaustion is a skip — the chat waits
 for a better tick and is never dropped for container-full reasons.
-Polls take the
+A poll that reads Gemini's region wall (`region_restricted`) is
+likewise a skip: the wall is an egress-region condition, not a
+property of the chat. Polls take the
 driver's operation lock non-blockingly — a chat whose account is
 mid-send or mid-login-handover is skipped that tick, never raced —
 and a down browser is relaunched through the driver's normal
@@ -422,6 +434,51 @@ driver now heals itself:
   the headed browser belongs to the user's session, and the
   handover's own lifecycle (with its sweep-and-retry) owns it.
 
+### Region-restriction wall & fallback page selection
+
+Gemini sometimes answers the app URL itself with a **region
+wall** — 「現在のところ、お住まいの国では Gemini をご利用いただけません」
+/ "Gemini isn't available in your country" — when Google judges
+the server's egress region unsupported (live incident
+2026-12-08). The wall poisoned reads twice over: the driver's
+fallback page picker took `ctx.pages[0]` unconditionally, so a
+stale wall tab hid a healthy Gemini tab from every fallback
+read (two MCP clients looking at the same server disagreed —
+they were reading different tabs), and the wall itself
+classified as `unknown`, indistinguishable from a rendering
+race. Now:
+
+- **Fallback page selection** (`_any_page`, behind health /
+  status / page_info / login detection): (a) a page registered
+  to an open chat session; (b) a Gemini page that is NOT
+  showing the wall — unregistered wall tabs passed on the way
+  are closed (stale tabs are pure PID cost under
+  `pids.max` 512); (c) when the wall is all there is, the wall
+  page itself, so callers can classify it; (d) the first
+  remaining page. A chat-registered page is never closed, and
+  during the login handover nothing is probed or closed.
+- **Detection** is conservative: the JP wall sentence's
+  phrases (「お住まいの国では」 + 「ご利用いただけません」) plus a
+  "Gemini" mention, or an EN country-availability phrase plus
+  a "Gemini" mention — a chat merely discussing countries
+  matches neither.
+- **Its own class everywhere**: health `region_restricted`
+  and `error_kind: "region_restricted"` (the result also
+  carries the `region_restricted` fact). On a wall,
+  `logged_in` stays `null` — the wall proves nothing about
+  login — login detection never reports a wall as a logout,
+  the auto-approve scan never treats it as a dialog, and
+  `_require_login` raises `RegionRestricted` (classified
+  `region_restricted`, not `login_required`). A watcher poll
+  that reads the wall is a **skip** (`skipped_region_restricted`):
+  no failure counted, the chat stays watched.
+- **Session-comparison diagnostics**: `browser_status` now
+  carries, per account, `pages`: every open tab of that
+  account's context as `{url, region_wall}`, and a top-level
+  `server` block `{pid, headless, tool_count}` — two MCP
+  clients can verify they are connected to the same server
+  process and looking at the same browsers, tab for tab.
+
 ### Models, limits, batch, agents
 
 `gemini_get_models(account)` returns the model picker's visible
@@ -509,12 +566,17 @@ from its Task-mode agents:
   polls instead of reporting the model unverified.
 - **Error taxonomy** — one `error_kind` enum across results:
   `ok, usage_limit, logged_out, browser_down, browser_crash,
-  browser_capacity_reached, disk_full, network,
-  model_unverified, login_required, unknown`.
+  browser_capacity_reached, region_restricted, chat_unverified,
+  disk_full, network, model_unverified, login_required, unknown`.
   `browser_capacity_reached` is the strict browser cap's refusal
   (see "Multiple Google accounts"): the cap was full and no
   running browser was evictable, so the launch did not happen —
   a clean, retryable-later answer, distinct from a crash.
+  `region_restricted` is Gemini's region wall (see
+  "Region-restriction wall & fallback page selection"): the
+  browser and page are fine, but Google refuses service for
+  the server's egress region — distinct from `logged_out`,
+  which the wall never proves.
   `gemini_health` is aligned to it (above); per-target results
   carry `error_kind` instead of bare exceptions where feasible.
 - **Double-post guard** — every successful send records a
