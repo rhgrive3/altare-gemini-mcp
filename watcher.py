@@ -47,6 +47,13 @@ Behaviour:
     pthread_create thread-exhaustion error — is a SKIP, not a
     failure: it does not count toward the drop bound. A watched
     chat is never dropped because the container was full.
+  - Page-crash self-healing composes with the above: when a
+    poll's state pass hits a crashed PAGE (TargetClosedError /
+    "Page crashed"), the driver invalidates itself inside the
+    pass (browser torn down, crash recorded), the poll classifies
+    as a browser_crash SKIP (chat stays watched, no failure
+    counted), and the NEXT tick's pass relaunches the browser
+    through the normal start path and resumes polling the chat.
   - Zombie sweep: every SWEEP_EVERY_TICKS ticks the loop runs
     the injected sweep_hook (the registry's orphan-Chrome sweep)
     — and also immediately when the injected session_check
