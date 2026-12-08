@@ -102,6 +102,18 @@ SEL_ACCOUNT_AVATAR = (
     'button[aria-label*="Google アカウント"], '
     'a[aria-label*="Google アカウント"]'
 )
+# Second positive signal, added after a live miss (2026-12-08): the
+# signed-in Gemini UI ALSO renders an account chip in the sidebar
+# FOOTER (bottom-left: avatar img + display name + plan, e.g. "Pro").
+# hataritu77's page showed exactly that chip in a screenshot while
+# _detect_login returned null — the top-bar avatar selector did not
+# match there (different markup, or detection raced the page load;
+# the default account's identical-looking chip WAS detected, so both
+# failure modes are plausible). _ACCOUNT_CHIP_JS below looks for a
+# visible Google-account avatar image inside that footer region and
+# reports structured facts; _interpret_chip_facts() decides. A
+# logged-out page puts a "Sign in" button in the same region instead
+# (already caught by SIGN_IN_SELECTORS before this runs).
 # File upload: the "+" / attach button and the hidden file input. UNVERIFIED
 SEL_ATTACH_BUTTON = 'button[aria-label*="Upload"], button[aria-label*="Attach"]'
 SEL_FILE_INPUT = 'input[type="file"]'
@@ -373,6 +385,122 @@ _TOGGLE_JS = """(label) => {
 }"""
 
 
+# JS used by _detect_login(): facts about the sidebar-footer account
+# chip (see SEL_ACCOUNT_AVATAR's comment). Returns structured facts
+# only — the True/None decision lives in _interpret_chip_facts() so
+# it is unit-testable without a browser. The "footer region" is the
+# bottom-left of the viewport: left strip (the sidenav is ~300px
+# wide), lower part of the screen. An avatar image counts only when
+# it is a Google account photo (googleusercontent.com) AND visible.
+_ACCOUNT_CHIP_JS = """() => {
+  const isVisible = (el) => {
+    const r = el.getBoundingClientRect();
+    if (!r || r.width === 0 || r.height === 0) return false;
+    const s = window.getComputedStyle(el);
+    return s.display !== 'none' && s.visibility !== 'hidden';
+  };
+  const W = window.innerWidth || 0;
+  const H = window.innerHeight || 0;
+  const inFooter = (r) =>
+    r.left < Math.min(360, W * 0.45) && r.bottom > H * 0.55 && r.top > H * 0.3;
+  let avatarInFooter = false;
+  let avatarAnywhere = false;
+  let chipText = '';
+  for (const img of document.querySelectorAll('img')) {
+    const src = img.getAttribute('src') || '';
+    if (!src.includes('googleusercontent.com')) continue;
+    if (!isVisible(img)) continue;
+    avatarAnywhere = true;
+    const r = img.getBoundingClientRect();
+    if (!inFooter(r)) continue;
+    avatarInFooter = true;
+    // Climb to the chip container and keep its text (display name /
+    // plan) as supporting evidence for the log line.
+    let node = img;
+    for (let i = 0; i < 5 && node.parentElement; i++) {
+      node = node.parentElement;
+      const t = ((node.innerText || '') + '').trim();
+      if (t) { chipText = t.slice(0, 120); break; }
+    }
+    break;
+  }
+  return {avatar_in_footer: avatarInFooter,
+          avatar_anywhere: avatarAnywhere,
+          chip_text: chipText};
+}"""
+
+
+# ---------------------------------------------------------------------------
+# /proc process matching (login-stack hygiene)
+#
+# Pure functions over (pid, argv) entries so the matching rules are
+# unit-testable with fake cmdlines — no real processes are consulted
+# (or killed) by the matchers themselves. read_proc_cmdlines() is the
+# only part that touches /proc.
+# ---------------------------------------------------------------------------
+
+def read_proc_cmdlines() -> list[tuple[int, list[str]]]:
+    """(pid, argv) for every process readable under /proc, excluding
+    this process. Best-effort: unreadable entries are skipped."""
+    entries: list[tuple[int, list[str]]] = []
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return entries
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == os.getpid():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                argv = [a.decode("utf-8", "replace")
+                        for a in fh.read().split(b"\0") if a]
+        except OSError:
+            continue
+        if argv:
+            entries.append((pid, argv))
+    return entries
+
+
+def match_vnc_pids(entries: list[tuple[int, list[str]]],
+                   display: str) -> list[int]:
+    """Pids running Xvnc serving exactly `display` (e.g. ":100").
+    The display must appear as its own argv token — the platform's
+    Xvnc on :99 never matches our :100."""
+    pids = []
+    for pid, argv in entries:
+        if os.path.basename(argv[0]) == "Xvnc" and display in argv[1:]:
+            pids.append(pid)
+    return pids
+
+
+def match_chrome_pids_for_profile(
+        entries: list[tuple[int, list[str]]],
+        profile_dir: str) -> list[int]:
+    """Pids of Chrome/Chromium processes whose --user-data-dir is
+    EXACTLY `profile_dir`. Conservative by construction: the program
+    name must look like a Chrome binary (chrome / google-chrome /
+    chromium / headless_shell / crashpad handler — Playwright's node
+    driver also mentions the profile path in its argv but is NOT a
+    browser process and never matches), and the profile path must
+    match byte-for-byte, so another account's browser (different
+    profile dir) can never be selected."""
+    if not profile_dir:
+        return []
+    wanted = f"--user-data-dir={profile_dir}"
+    pids = []
+    for pid, argv in entries:
+        prog = os.path.basename(argv[0]).lower()
+        if "chrome" not in prog and "chromium" not in prog \
+                and "headless_shell" not in prog:
+            continue
+        if wanted in argv[1:]:
+            pids.append(pid)
+    return pids
+
+
 class LoginRequired(RuntimeError):
     """Raised when the persistent profile is not logged in to Google."""
 
@@ -466,12 +594,16 @@ class GeminiDriver:
 
     # -- lifecycle ---------------------------------------------------------
 
-    async def start(self, headless: bool | None = None) -> None:
+    async def start(self, headless: bool | None = None,
+                    launch_timeout_ms: int | None = None) -> None:
         """Launch the persistent context if not already running.
 
         `headless=None` uses the base mode from construction; the login
         handover passes False explicitly (headed, under Xvnc).
-        """
+        `launch_timeout_ms` overrides Playwright's launch deadline
+        (default 180s) — the handover passes a shorter one so a hung
+        launch fails fast enough for login_start's sweep-and-retry to
+        be useful."""
         if self._ctx is not None:
             return
         if headless is None:
@@ -521,6 +653,8 @@ class GeminiDriver:
         ctx_kwargs: dict = {}
         if self.browser_channel and self.browser_channel != "chromium":
             ctx_kwargs["channel"] = self.browser_channel
+        if launch_timeout_ms is not None:
+            ctx_kwargs["timeout"] = launch_timeout_ms
         self._ctx = await self._pw.chromium.launch_persistent_context(
             self.profile_dir,
             headless=headless,
@@ -569,51 +703,35 @@ class GeminiDriver:
 
     @classmethod
     def _our_vnc_pids(cls) -> list[int]:
-        pids: list[int] = []
-        try:
-            entries = os.listdir("/proc")
-        except OSError:
-            return pids
-        display_num = cls.VNC_DISPLAY.lstrip(":")
-        for entry in entries:
-            if not entry.isdigit():
-                continue
-            pid = int(entry)
-            if pid == os.getpid():
-                continue
-            try:
-                with open(f"/proc/{pid}/cmdline", "rb") as fh:
-                    argv = [a.decode("utf-8", "replace")
-                            for a in fh.read().split(b"\0") if a]
-            except OSError:
-                continue
-            if not argv:
-                continue
-            prog = os.path.basename(argv[0])
-            if prog == "Xvnc" and f":{display_num}" in argv[1:]:
-                pids.append(pid)
-        return pids
+        return match_vnc_pids(read_proc_cmdlines(), cls.VNC_DISPLAY)
 
-    async def _kill_our_vnc_processes(self) -> None:
-        """SIGTERM (then SIGKILL) every Xvnc :100 process — ours only,
-        including orphans from a previous server run."""
+    @staticmethod
+    async def _terminate_pids(pids: list[int]) -> None:
+        """SIGTERM, brief grace period, then SIGKILL — for pids the
+        callers have already matched conservatively as OURS."""
         import signal as _signal
 
-        pids = self._our_vnc_pids()
         for pid in pids:
             try:
                 os.kill(pid, _signal.SIGTERM)
             except OSError:
                 pass
         for _ in range(25):
-            if not self._our_vnc_pids():
-                break
+            alive = [pid for pid in pids
+                     if os.path.exists(f"/proc/{pid}")]
+            if not alive:
+                return
             await asyncio.sleep(0.2)
-        for pid in self._our_vnc_pids():
+        for pid in pids:
             try:
                 os.kill(pid, _signal.SIGKILL)
             except OSError:
                 pass
+
+    async def _kill_our_vnc_processes(self) -> None:
+        """SIGTERM (then SIGKILL) every Xvnc :100 process — ours only,
+        including orphans from a previous server run."""
+        await self._terminate_pids(self._our_vnc_pids())
         # A dead Xvnc can leave its socket/lock behind; a stale lock
         # makes the next Xvnc refuse to start. They are ours (:100).
         display_num = self.VNC_DISPLAY.lstrip(":")
@@ -623,6 +741,63 @@ class GeminiDriver:
                 os.unlink(path)
             except OSError:
                 pass
+
+    # Chrome profile singleton files. A Chrome that died without
+    # closing (e.g. a launch_persistent_context that timed out at
+    # 180s and left a zombie, observed live 2026-12-08 on the
+    # rhgrive account) leaves these behind, and the NEXT launch on
+    # the same profile then fails instantly with TargetClosedError
+    # or hangs against the zombie's lock.
+    PROFILE_LOCK_FILES = ("SingletonLock", "SingletonSocket",
+                          "SingletonCookie")
+
+    @staticmethod
+    def _remove_stale_profile_locks(profile_dir: str,
+                                    live_pids: list[int]) -> list[str]:
+        """Remove Chrome's singleton lock files from `profile_dir`
+        — ONLY when `live_pids` (Chrome processes currently using
+        exactly this profile, from match_chrome_pids_for_profile)
+        is empty. Returns the file names actually removed. Pure
+        apart from the unlinks themselves, so tests can drive it
+        with fake live-pid lists."""
+        if live_pids:
+            return []
+        removed = []
+        for name in GeminiDriver.PROFILE_LOCK_FILES:
+            try:
+                os.unlink(os.path.join(profile_dir, name))
+                removed.append(name)
+            except OSError:
+                pass
+        return removed
+
+    async def _sweep_login_leftovers(self) -> dict:
+        """Pre-launch hygiene for the login handover on THIS
+        account's profile: kill zombie Chrome processes still
+        holding the profile (left by a timed-out / crashed launch
+        attempt), then drop the profile's singleton locks if — and
+        only if — no live Chrome uses the profile anymore. Matches
+        are by exact --user-data-dir, so other accounts' running
+        browsers are never touched. Returns a small report dict;
+        every action is also printed to the server log."""
+        entries = read_proc_cmdlines()
+        zombies = match_chrome_pids_for_profile(entries,
+                                                self.profile_dir)
+        if zombies:
+            print(f"[login-sweep] account profile {self.profile_dir}: "
+                  f"killing zombie Chrome pids {zombies}",
+                  flush=True)
+            await self._terminate_pids(zombies)
+            entries = read_proc_cmdlines()
+        live = match_chrome_pids_for_profile(entries, self.profile_dir)
+        removed = self._remove_stale_profile_locks(self.profile_dir,
+                                                   live)
+        if removed:
+            print(f"[login-sweep] account profile {self.profile_dir}: "
+                  f"removed stale locks {removed}", flush=True)
+        return {"killed_chrome_pids": zombies,
+                "removed_locks": removed,
+                "live_chrome_pids": live}
 
     @classmethod
     def _step_error(cls, step: str, detail: str) -> RuntimeError:
@@ -814,27 +989,57 @@ class GeminiDriver:
             size = await self._measure_window_size(page)
         return {**size, "corrected": corrected}
 
+    async def _launch_headed(self) -> tuple[Page, dict]:
+        """One headed-launch attempt for the login handover: start
+        the browser on the Xvnc display (which _start_vnc_stack has
+        already brought up and verified), open the Gemini app, and
+        verify the window size. Raises whatever the launch raises —
+        login_start owns the sweep-and-retry policy."""
+        await self.start(headless=False, launch_timeout_ms=120_000)
+        page = await self._any_page()
+        await page.goto(GEMINI_APP, wait_until="domcontentloaded",
+                        timeout=60_000)
+        window_size = await self._verify_window_size(page)
+        return page, window_size
+
     async def login_start(self) -> dict:
         """Enter login-handover mode: headed Chromium under Xvnc on
         the same persistent profile, opened on the Gemini app. The
-        caller (server.py) exposes it at /vnc/ behind the MCP token."""
+        caller (server.py) exposes it at /vnc/ behind the MCP token.
+
+        Hardened after a live double failure (2026-12-08, account
+        rhgrive): the first launch_persistent_context timed out at
+        180s (two other accounts' browsers were up — resource
+        contention) and left a zombie Chrome holding the profile;
+        the retry then died instantly with TargetClosedError
+        against the zombie / its stale SingletonLock. So: sweep
+        this profile's zombie Chromes and stale locks BEFORE
+        launching, and if the launch still fails, sweep once more
+        and retry exactly ONCE before raising."""
         async with self._lock:
             # Closing the headless context releases the profile lock so
             # the headed instance can use the same profile dir.
             await self.close()
+            sweep = await self._sweep_login_leftovers()
             await self._start_vnc_stack()
             self._login_mode = True
+            attempts = 1
             try:
-                await self.start(headless=False)
-                page = await self._any_page()
-                await page.goto(GEMINI_APP, wait_until="domcontentloaded",
-                                timeout=60_000)
-                window_size = await self._verify_window_size(page)
-            except Exception:
-                self._login_mode = False
+                page, window_size = await self._launch_headed()
+            except Exception as first_exc:
+                print(f"[login-start] first headed launch failed: "
+                      f"{first_exc!r}; sweeping and retrying once",
+                      flush=True)
                 await self.close()
-                await self._stop_vnc_stack()
-                raise
+                sweep = await self._sweep_login_leftovers()
+                attempts = 2
+                try:
+                    page, window_size = await self._launch_headed()
+                except Exception:
+                    self._login_mode = False
+                    await self.close()
+                    await self._stop_vnc_stack()
+                    raise
             return {
                 "status": "login_mode",
                 "vnc_ready": True,
@@ -843,6 +1048,8 @@ class GeminiDriver:
                 "vnc_log": self.VNC_LOG_PATH,
                 "vnc_path": "/vnc/",
                 "window_size": window_size,
+                "launch_attempts": attempts,
+                "pre_launch_sweep": sweep,
                 "url": page.url,
                 "note": "Headed Chromium is open on the Gemini app. "
                         "Connect to /vnc/ with the MCP token, log in to "
@@ -962,19 +1169,23 @@ class GeminiDriver:
                 continue
         return False
 
-    async def _detect_login(self, page: Page) -> bool | None:
-        """Tri-state login detection — conservative and evidence-based.
+    @staticmethod
+    def _interpret_chip_facts(facts: dict | None) -> bool | None:
+        """Decide login from _ACCOUNT_CHIP_JS facts. True ONLY when
+        a visible Google account avatar sits in the sidebar-footer
+        region (the signed-in account chip). An avatar elsewhere on
+        the page is weaker evidence (it can appear in content) and
+        decides nothing; no avatar decides nothing either — the
+        logged-out case is proven by the sign-in affordances, which
+        _detect_login checks first."""
+        if not facts:
+            return None
+        if facts.get("avatar_in_footer"):
+            return True
+        return None
 
-        True  : positive evidence of a signed-in UI — a visible Google
-                account avatar/button AND no sign-in affordance.
-        False : the page is a Google sign-in page (accounts.google.com),
-                or a visible "Sign in" affordance is shown.
-        None  : neither kind of evidence — unknown. Absence of evidence
-                is never treated as proof either way. (The previous
-                heuristic inferred state from a missing prompt input /
-                the URL and reported logged_in=True for a fresh empty
-                profile; that failure mode is why this is tri-state.)
-        """
+    async def _detect_login_once(self, page: Page) -> bool | None:
+        """One detection pass over the page as it stands right now."""
         if "accounts.google.com" in (page.url or ""):
             return False
         for selector in SIGN_IN_SELECTORS:
@@ -982,7 +1193,46 @@ class GeminiDriver:
                 return False
         if await self._any_visible(page, SEL_ACCOUNT_AVATAR):
             return True
+        # Sidebar-footer account chip (see SEL_ACCOUNT_AVATAR's
+        # comment): the signal that was missed live for hataritu77.
+        try:
+            facts = await page.evaluate(_ACCOUNT_CHIP_JS)
+        except Exception:  # noqa: BLE001 - no evidence, not a crash
+            facts = None
+        if self._interpret_chip_facts(facts) is True:
+            print(f"[detect-login] account chip in sidebar footer: "
+                  f"{(facts or {}).get('chip_text')!r}", flush=True)
+            return True
         return None
+
+    async def _detect_login(self, page: Page) -> bool | None:
+        """Tri-state login detection — conservative and evidence-based.
+
+        True  : positive evidence of a signed-in UI — a visible Google
+                account avatar/button, or the sidebar-footer account
+                chip, AND no sign-in affordance.
+        False : the page is a Google sign-in page (accounts.google.com),
+                or a visible "Sign in" affordance is shown.
+        None  : neither kind of evidence — unknown. Absence of evidence
+                is never treated as proof either way. (The previous
+                heuristic inferred state from a missing prompt input /
+                the URL and reported logged_in=True for a fresh empty
+                profile; that failure mode is why this is tri-state.)
+
+        An undecided first pass is retried ONCE after a short settle:
+        the Gemini SPA renders its chrome asynchronously, and a check
+        that races the initial render sees neither the avatar nor
+        the sign-in button (a plausible contributor to the live
+        hataritu77 null, where a screenshot showed the signed-in
+        chip plainly)."""
+        state = await self._detect_login_once(page)
+        if state is not None:
+            return state
+        try:
+            await page.wait_for_timeout(1_500)
+        except Exception:  # noqa: BLE001 - page gone: still unknown
+            return None
+        return await self._detect_login_once(page)
 
     async def _require_login(self, page: Page) -> None:
         state = await self._detect_login(page)
@@ -1544,6 +1794,25 @@ class DriverRegistry:
                     "VNC login screen is single).")
             result = await self.get(label).login_start()
             self._login_account = label
+            # Resource contention is a real failure factor here
+            # (a headed launch timed out at 180s while two other
+            # accounts' browsers were up): surface how many OTHER
+            # accounts' browsers are running, so the caller can see
+            # the contention instead of guessing. Other browsers are
+            # NEVER closed automatically — their accounts may be
+            # mid-work.
+            others = [name for name in self.running_labels()
+                      if name != label]
+            result["other_browsers_up"] = len(others)
+            if others:
+                result["contention_warning"] = (
+                    f"{len(others)} other account browser(s) are "
+                    f"running ({', '.join(sorted(others))}); the "
+                    "container has ~4 GiB RAM, so a headed launch "
+                    "under contention can be slow.")
+                print(f"[login-start] account {label!r} entering "
+                      f"login mode with {len(others)} other "
+                      f"browser(s) up: {sorted(others)}", flush=True)
             return {"account": label, **result}
 
     async def login_done(self, label: str | None = None) -> dict:
