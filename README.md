@@ -46,6 +46,7 @@ MCP client ──HTTPS──▶ Altare Docker App  https://<app>.go.altare.globa
 | `approvals_log.py` | On-disk approvals log (`/data/approvals.json`): every auto-approved dialog (account, chat, button, dialog text, matched action words, time), same write/corruption rules as the jobs ledger |
 | `disk_tools.py` | Data-folder disk tooling: read-only usage attribution (per top-level entry, per profile) and the whitelist-only Chrome cache cleanup behind `server_disk_usage` / `server_cleanup_caches` |
 | `watcher.py` | Resident chat watcher: background poll loop + persisted watch set (`/data/watch.json`) behind `gemini_get_watch` — see "Resident watcher" below |
+| `supervision.py` | Pure supervision logic (no browser imports): the error taxonomy, `task_state` computation, snapshot diffing for `gemini_wait_event` / `gemini_get_delta`, delta cursors, send fingerprints — see "Supervision" below |
 | `Dockerfile` | Playwright Python base image + TigerVNC Xvnc; copies the vendored noVNC client from `novnc/` |
 | `research.md` | Altare / FastMCP / ChatGPT-connector research with sources |
 
@@ -55,7 +56,7 @@ Every tool below takes an optional `account` label (default
 `"default"`) selecting which Google account it operates on — see
 "Multiple Google accounts".
 
-`gemini_send_prompt(chat_id|"new", text, task_mode, model="Neon", account)`,
+`gemini_send_prompt(chat_id|"new", text, task_mode, model="Neon", strict_model, account)`,
 `gemini_get_state(chat_id, account)`, `gemini_new_chat(account)`,
 `gemini_list_chats(account)`, `gemini_switch_chat(chat_id, account)`,
 `gemini_upload_file(chat_id, path?, content_base64?, filename?, account)`,
@@ -71,8 +72,10 @@ Every tool below takes an optional `account` label (default
 `gemini_batch_send(items)`, `gemini_wait_any(targets, timeout_seconds)`,
 `gemini_batch_get_state(targets)`, `gemini_get_agents(account, chat_id)`,
 `gemini_get_approvals(account?, chat_id?)`, `gemini_get_watch()`,
-`server_disk_usage()`, `server_cleanup_caches()`
-(31 tools).
+`server_disk_usage()`, `server_cleanup_caches()`,
+`gemini_batch_status(targets)`, `gemini_wait_event(targets, events?, timeout_seconds)`,
+`gemini_get_delta(account, chat_id)`, `gemini_get_model(account, chat_id?)`
+(35 tools).
 
 On an existing chat, `gemini_get_state` (and `gemini_switch_chat`)
 waits for the conversation to finish rendering before reporting —
@@ -108,8 +111,12 @@ corrupt file degrades to an empty ledger, never a crash.
 browsers down); `gemini_get_history(account, chat_id)` returns one
 chat's record. `gemini_health(account)` classifies a live account
 without launching anything: `ok / logged_out / browser_down /
-crashed / generating / usage_limit / unknown` (usage-limit banners
-are matched from the page's own text, EN + JP).
+browser_crash / generating / usage_limit / disk_full / unknown`
+(usage-limit banners are matched from the page's own text, EN + JP;
+`disk_full` is the server-level class — the data filesystem at
+≥ 95% used — and overrides only the soft `ok`/`generating`/
+`unknown` classes). The result also carries `error_kind` from the
+shared error taxonomy (see "Supervision").
 `gemini_retry(account, chat_id?)` re-sends the last failed send
 for a chat — but first checks the chat's visible user messages:
 if the prompt already appears there, it does NOT resend
@@ -141,10 +148,14 @@ start path, so the `MAX_BROWSERS` cap applies unchanged. The
 watcher never sends prompts and never clicks anything beyond the
 auto-approve path inside the state pass. `gemini_get_watch()`
 reports `{enabled, running, poll_interval_seconds, chats}`.
-Set `WATCHER=0` to disable it entirely. Honest note: it only
-watches chats the server has seen send/generate — a chat created
-entirely outside this server is not watched until some tool call
-observes it generating here.
+Set `WATCHER=0` to disable it entirely. On startup the watcher
+also **adopts** any chat whose latest jobs-ledger state is
+`generating` into the watch set, so a generation in flight across
+a restart/redeploy is watched to completion even when the
+persisted watch file never recorded it. Honest note: beyond that
+adoption, it only watches chats the server has seen
+send/generate — a chat created entirely outside this server is
+not watched until some tool call observes it generating here.
 
 ### Auto-approval of in-app prompts
 
@@ -275,13 +286,77 @@ timeout_seconds)` polls every ~5 s and returns the moment one
 target finishes (server-side cap 600 s, clamping reported);
 `gemini_batch_get_state(targets)` is the one-call snapshot.
 `gemini_get_agents(account, chat_id)` reports the agent/step
-entries the Task-mode UI itself displays (label + displayed
-status + the raw texts they came from) — UI-visible information
-only; when nothing agent-like is shown it returns an empty list
-with a note rather than inventing counts. Its scrape patterns
+entries the Task-mode UI itself displays — per agent `{label,
+status, activity, result_excerpt, completed_at, text, source}`
+plus `parent_state` / `task_state` (see "Supervision") and the
+raw texts they came from — UI-visible information only; when
+nothing agent-like is shown it returns an empty list with a note
+rather than inventing counts. `activity` is the latest work line
+the entry shows, `result_excerpt` the result text it shows once
+finished (≤300 chars), `completed_at` a timestamp the entry
+itself displays verbatim; fields the UI does not show are `null`,
+never reconstructed. Its scrape patterns
 (`AGENT_CONTAINER_SELECTORS` + status keywords in
 `gemini_driver.py`) are first-cut and meant to be tightened from
 the `raw_texts` of a live running Task chat.
+
+### Supervision
+
+The tools a supervisor (e.g. ChatGPT) drives a fleet of Task
+chats with. All state reporting separates the parent conversation
+from its Task-mode agents:
+
+- **`task_state`** (in `gemini_get_state`, `gemini_get_agents`,
+  and every supervision result) is the OVERALL task state:
+  `"generating"` while the parent is generating **or any agent
+  is still running** — a finished parent with running children is
+  NOT finished (this exact case occurred in production).
+  `parent_state` reports the parent alone; `gemini_get_state`'s
+  legacy `state` field now mirrors `task_state`.
+- **`gemini_batch_status(targets)`** — one-call snapshot for up to
+  25 `{account?, chat_id}` targets: per target `{parent_state,
+  task_state, agents: {total, running, completed, list}, model,
+  latest_reply_excerpt (≤500 chars), pending_dialog, error_kind}`,
+  failures isolated per target.
+- **`gemini_wait_event(targets, events?, timeout_seconds=20)`** —
+  polls every ~3 s with the same state pass as `get_state`
+  (auto-approve and ledger recording apply) and returns as soon
+  as any watched event fires on any target: `agent_completed`,
+  `new_reply`, `approval_pending`, `error`, `finished` (snapshot
+  transitions; already-finished / approval-already-pending /
+  read-error fire from the first poll). On timeout: `fired: []` +
+  snapshot + `timed_out: true`. Server-side cap 600 s.
+- **`gemini_get_delta(account, chat_id)`** — only what changed
+  since the last read of that chat (`get_state` / `batch_status` /
+  `batch_get_state` / `get_delta`, whichever was most recent):
+  full new replies, newly completed agents, state transitions,
+  `pending_dialog` appearance. The cursor is per (account, chat),
+  kept in memory and persisted in the jobs ledger file, so it
+  survives restarts; the first read returns the full picture with
+  `initial: true`, and `cursor_reset: true` marks a baseline the
+  page contradicted (reply count shrank). Watcher polls do NOT
+  advance cursors — they are not client reads.
+- **Strict model verification** — `gemini_send_prompt` accepts
+  `strict_model: true`: with a model requested, the send only
+  proceeds when the picker positively verifies that model as
+  selected (open menu → switch if needed → re-read); any failure
+  aborts WITHOUT sending, with `error_kind: "model_unverified"`.
+  `gemini_get_model(account, chat_id?)` reads the picker without
+  sending: `{selected_model, options_visible, verified}`.
+- **Error taxonomy** — one `error_kind` enum across results:
+  `ok, usage_limit, logged_out, browser_down, browser_crash,
+  disk_full, network, model_unverified, login_required, unknown`.
+  `gemini_health` is aligned to it (above); per-target results
+  carry `error_kind` instead of bare exceptions where feasible.
+- **Double-post guard** — every successful send records a
+  fingerprint (account, chat, sha256 of the prompt) in the jobs
+  ledger. A repeat `gemini_send_prompt` to an EXISTING chat with
+  an identical fingerprint within 10 minutes first checks the
+  chat's visible user messages: if the prompt is already there,
+  nothing is reposted (`{already_sent: true}`); if it is not
+  visible the send proceeds — with `idempotency_unverified: true`
+  when the messages could not be read at all, mirroring
+  `gemini_retry`'s honesty rules.
 
 ## Environment variables
 
