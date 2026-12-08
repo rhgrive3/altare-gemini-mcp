@@ -123,6 +123,20 @@ SEL_DOWNLOAD_BUTTON = (
     'button[aria-label*="Download"], a[aria-label*="Download"], '
     'button[aria-label*="ダウンロード"], a[aria-label*="ダウンロード"]'
 )
+# Visible-text markers of Gemini's usage-limit state, matched
+# case-insensitively against the page's innerText (Japanese markers
+# are unaffected by lowercasing). Deliberately specific phrases —
+# a bare "limit" would false-positive on help/settings text.
+USAGE_LIMIT_MARKERS = (
+    "reached your usage limit",
+    "reached your limit",
+    "you've reached your limit",
+    "you have reached your limit",
+    "usage limit reached",
+    "上限に達しました",
+    "利用上限に達し",
+    "使用上限に達し",
+)
 # Task-mode toggle. CALIBRATED (logged-out DOM, 2026-12-08): the Gemini
 # landing page renders separate buttons whose exact visible text is
 # "Chat" and "Task" (the Chat/Task toggle), plus a mode picker button
@@ -433,6 +447,29 @@ _ACCOUNT_CHIP_JS = """() => {
   return {avatar_in_footer: avatarInFooter,
           avatar_anywhere: avatarAnywhere,
           chip_text: chipText};
+}"""
+
+
+# JS used by get_user_messages(): the texts of the user's own
+# messages in a chat, in DOM order. Gemini renders them as
+# <user-query> elements; fallbacks cover class-based markup. Used by
+# the retry path's double-send guard — it must see what the chat
+# actually contains, not what the ledger believes was sent.
+_USER_MESSAGES_JS = """() => {
+  const isVisible = (el) => {
+    const r = el.getBoundingClientRect();
+    if (!r || r.width === 0 || r.height === 0) return false;
+    const s = window.getComputedStyle(el);
+    return s.display !== 'none' && s.visibility !== 'hidden';
+  };
+  let nodes = Array.from(document.querySelectorAll('user-query'));
+  if (!nodes.length)
+    nodes = Array.from(
+      document.querySelectorAll('.user-query-text'));
+  nodes = nodes.filter(
+    n => !nodes.some(m => m !== n && m.contains(n)));
+  return nodes.filter(isVisible)
+              .map(n => ((n.innerText || '') + '').trim());
 }"""
 
 
@@ -1145,6 +1182,101 @@ class GeminiDriver:
         return {"browser": "up",
                 "logged_in": await self._login_state_on_current_page(),
                 "open_chats": chats}
+
+    # -- health ------------------------------------------------------------
+
+    @staticmethod
+    def _text_shows_usage_limit(text: str) -> bool:
+        """True when page text carries a usage-limit marker
+        (USAGE_LIMIT_MARKERS, case-insensitive). Pure — fixture-
+        tested."""
+        lowered = (text or "").lower()
+        return any(marker in lowered for marker in USAGE_LIMIT_MARKERS)
+
+    @staticmethod
+    def _classify_health(facts: dict) -> str:
+        """Map gathered page facts to one health class:
+        browser_down / crashed / usage_limit / logged_out /
+        generating / ok / unknown. Pure — fixture-tested.
+        Precedence: a dead browser beats everything; a usage-limit
+        banner beats logged_out (the banner is the actionable
+        fact); logged_out beats generating (a signed-out page's
+        Stop button is not a generation); generating beats ok."""
+        if not facts.get("browser_up"):
+            return "browser_down"
+        if not facts.get("page_alive"):
+            return "crashed"
+        if facts.get("usage_limit"):
+            return "usage_limit"
+        if facts.get("logged_in") is False:
+            return "logged_out"
+        if facts.get("generating"):
+            return "generating"
+        if facts.get("logged_in") is True:
+            return "ok"
+        return "unknown"
+
+    async def health(self) -> dict:
+        """Classify this account's health from its LIVE page —
+        without launching anything: a down browser reports
+        browser_down (gemini_health must never start a browser just
+        to look). The current page is inspected as-is (no
+        navigation), like snapshot()."""
+        base = {"login_mode": self._login_mode,
+                "profile_dir": self.profile_dir,
+                "open_chats": sorted(self._chats.keys())}
+        if self._ctx is None:
+            return {"health": "browser_down", "browser": "down",
+                    "logged_in": None, "generating": False,
+                    "usage_limit_detected": False, **base}
+        facts: dict = {"browser_up": True, "page_alive": False,
+                       "usage_limit": False, "logged_in": None,
+                       "generating": False}
+        try:
+            page = await self._any_page()
+            await page.evaluate("() => 1")
+            facts["page_alive"] = True
+        except Exception:  # noqa: BLE001 - a dead context IS the fact
+            return {"health": "crashed", "browser": "up",
+                    "logged_in": None, "generating": False,
+                    "usage_limit_detected": False, **base}
+        try:
+            facts["logged_in"] = await self._detect_login(page)
+        except Exception:  # noqa: BLE001 - unknown is a valid answer
+            facts["logged_in"] = None
+        try:
+            text = await page.evaluate(
+                "() => (document.body && document.body.innerText) "
+                "|| ''")
+            facts["usage_limit"] = self._text_shows_usage_limit(text)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            generating = await self._is_generating(page)
+            if not generating:
+                for session in self._chats.values():
+                    if not session.page.is_closed() and \
+                            await self._is_generating(session.page):
+                        generating = True
+                        break
+            facts["generating"] = generating
+        except Exception:  # noqa: BLE001
+            pass
+        return {"health": self._classify_health(facts),
+                "browser": "up", "logged_in": facts["logged_in"],
+                "generating": facts["generating"],
+                "usage_limit_detected": facts["usage_limit"], **base}
+
+    async def get_user_messages(self, chat_id: str) -> list[str]:
+        """The user's own message texts in a chat, read from the
+        live page (DOM order). Used by the retry double-send guard.
+        An unreadable page yields [] — the guard treats that as
+        'not seen', and the retry docstring owns that risk."""
+        page = await self._page_for(chat_id)
+        try:
+            return await page.evaluate(_USER_MESSAGES_JS)
+        except Exception:  # noqa: BLE001 - no evidence
+            return []
 
     # -- helpers -----------------------------------------------------------
 

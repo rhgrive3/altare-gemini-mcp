@@ -219,6 +219,42 @@ def _package_download(path: str) -> dict:
     return result
 
 
+def _normalize_prompt_text(text: str) -> str:
+    """Whitespace-normalise a prompt/message for comparison, and
+    drop a trailing ellipsis — the UI may render a long message
+    truncated with "…", which must not defeat the prefix match."""
+    out = " ".join(str(text or "").split())
+    while out.endswith("…"):
+        out = out[:-1].rstrip()
+    if out.endswith("..."):
+        out = out[:-3].rstrip()
+    return out
+
+
+def _prompt_already_present(prompt: str, messages: list[str]) -> bool:
+    """Double-send guard for gemini_retry: True when the prompt
+    already appears among a chat's user messages. Comparison is
+    whitespace-normalised; an exact match always counts, and a
+    prefix match counts only when the shorter side is at least 20
+    chars (Gemini may render a long prompt truncated, but a short
+    prompt like 「はい」 must not 'match' every longer message that
+    starts with it). Pure — fixture-tested."""
+    target = _normalize_prompt_text(prompt)
+    if not target:
+        return False
+    for message in messages:
+        seen = _normalize_prompt_text(message)
+        if not seen:
+            continue
+        if seen == target:
+            return True
+        shorter = min(len(seen), len(target))
+        if shorter >= 20 and (seen.startswith(target)
+                              or target.startswith(seen)):
+            return True
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Browser lifecycle
 # ---------------------------------------------------------------------------
@@ -600,6 +636,103 @@ async def gemini_get_history(account: str = "default",
         return {"account": label, "found": True, "job": job}
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
+
+
+# ---------------------------------------------------------------------------
+# Health + safe retry (feature 5)
+# ---------------------------------------------------------------------------
+
+@mcp.tool
+async def gemini_health(account: str = "default") -> dict:
+    """Classify one account's health from its live page:
+    "ok" / "logged_out" / "browser_down" / "crashed" /
+    "generating" / "usage_limit" / "unknown", plus the facts the
+    classification used (logged_in, generating,
+    usage_limit_detected). NEVER launches a browser — a down
+    browser is reported as browser_down."""
+    try:
+        label = sanitize_account_label(account)
+        result = await registry.get(label).health()
+        return {"account": label, **result}
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+
+
+@mcp.tool
+async def gemini_retry(account: str = "default",
+                       chat_id: str = "") -> dict:
+    """Retry the last FAILED send for an account, from the jobs
+    ledger (state "error" or "send_unconfirmed" — see
+    gemini_get_jobs). Pass chat_id to target one chat's failed job;
+    without it, the account's most recent failed send is used.
+
+    Double-send prevention: when the failed job has a known chat,
+    that chat's user messages are read from the live page first.
+    If the prompt already appears there, NOTHING is resent — the
+    result is {retried: false, reason: "already_present"} plus the
+    chat's current state. If the failed send never produced a chat
+    id, there is no chat to verify against, so retry refuses
+    ({reason: "cannot_verify"}) rather than risk a duplicate.
+
+    Note: the ledger stores prompts truncated to 500 chars, so a
+    retried send resends the RECORDED text — for an originally
+    longer prompt that is the truncated text, and the result says
+    so (prompt_may_be_truncated)."""
+    try:
+        label = sanitize_account_label(account)
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+    job = ledger.latest_failed(label, chat_id or None)
+    if job is None:
+        return {"account": label, "retried": False,
+                "reason": "nothing_to_retry",
+                "note": "no failed send recorded for this "
+                        "account/chat in the jobs ledger"}
+    target_chat = job.get("chat_id")
+    prompt = job.get("prompt") or ""
+    truncated = len(prompt) >= 500
+    if not target_chat:
+        return {"account": label, "retried": False,
+                "reason": "cannot_verify", "job": job,
+                "note": "the failed send never produced a chat id, "
+                        "so there is no chat to check for a "
+                        "duplicate; refusing to resend blind"}
+    drv = registry.get(label)
+    try:
+        messages = await drv.get_user_messages(target_chat)
+    except Exception as exc:  # noqa: BLE001
+        return {"account": label, "retried": False,
+                "reason": "cannot_verify", "job": job,
+                "note": f"could not read the chat's messages to "
+                        f"verify: {exc!r}"}
+    if _prompt_already_present(prompt, messages):
+        state = None
+        try:
+            state = await drv.get_state(target_chat)
+            _record_state(label, target_chat, state)
+        except Exception:  # noqa: BLE001 - state is best-effort here
+            state = None
+        return {"account": label, "retried": False,
+                "reason": "already_present", "job": job,
+                "current_state": state,
+                "note": "the prompt is already in the chat; "
+                        "nothing was resent"}
+    try:
+        result = await drv.send_prompt(
+            target_chat, prompt,
+            task_mode=bool(job.get("task_mode")),
+            model=job.get("model"))
+    except Exception as exc:  # noqa: BLE001
+        _record_send(label, target_chat, prompt,
+                     bool(job.get("task_mode")), job.get("model"),
+                     error=exc)
+        return {"account": label, "retried": False,
+                "reason": "resend_failed", **_err(exc)}
+    _record_send(label, target_chat, prompt,
+                 bool(job.get("task_mode")), job.get("model"),
+                 result=result)
+    return {"account": label, "retried": True, "job": job,
+            "prompt_may_be_truncated": truncated, **result}
 
 
 # ---------------------------------------------------------------------------
