@@ -97,9 +97,24 @@ from gemini_driver import (
     sanitize_account_label,
 )
 from approvals_log import ApprovalsLog
+from core_guard import disable_core_dumps, sweep_core_dumps
 from disk_tools import build_usage_report, cleanup_profiles, resolve_data_dir
 from jobs_ledger import JobsLedger
 from watcher import ChatWatcher, WatchStore, parse_watcher_enabled
+
+# Core dumps FIRST, before anything else in this process runs:
+# Chrome crashes used to litter the container home with core.*
+# files up to 1.5 GiB each (2026-12-08: 43 dumps, 16.79/15 GiB,
+# and the platform refused to start the app). Disable dumps for
+# this process — Chrome children inherit the limit — and sweep
+# any strays earlier runs left in the working directory / $HOME
+# (/data is never swept; core_guard refuses it). Neither step may
+# block startup, so both report and move on.
+_ok, _msg = disable_core_dumps()
+print(f"[core-dumps] {_msg}", flush=True)
+_swept = sweep_core_dumps([os.getcwd(), os.path.expanduser("~")])
+print(f"[core-dumps] swept {_swept['removed']} pre-existing core "
+      f"file(s), {_swept['bytes']} byte(s) freed", flush=True)
 
 TOKEN = os.environ.get("MCP_TOKEN", "")
 if not TOKEN:
