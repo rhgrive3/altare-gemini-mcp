@@ -133,14 +133,26 @@ Note: automating a consumer web UI sits in a grey area of Google's terms;
 this is for the account owner's own use, at their own risk, at human-like
 volume. See `research.md`.
 
-## ChatGPT connection — known caveat
+## Connecting from ChatGPT
 
-ChatGPT's developer-mode connector UI expects an **OAuth 2.1** flow and
-offers no static bearer-header field (see `research.md` §6). This skeleton
-ships bearer auth per spec, which works with generic MCP clients today.
-To connect ChatGPT itself, an OAuth layer (FastMCP supports OAuth
-providers / OIDC proxy) will likely need to be added in front — decide at
-deploy time after testing what the current ChatGPT UI accepts.
+ChatGPT's custom-MCP registration UI offers only **"No authentication"**
+or **"OAuth"** — there is no field for a static bearer token. So
+register the server in ChatGPT like this:
+
+- **URL:** `https://gemini-mcp.go.altare.global/mcp?token=<MCP_TOKEN>`
+- **Authentication:** **No authentication** （認証なし）
+
+The token still gates every request: `QueryTokenAuthMiddleware` in
+`server.py` turns a matching `?token=` query parameter into the usual
+`Authorization: Bearer …` header before FastMCP's verifier runs (a
+wrong token gets the same 401 as no token). Keep the URL private —
+anyone who has it has the token.
+
+Other MCP clients that can send headers (Claude, Cursor, FastMCP
+client, mcp-remote) should use the plain endpoint
+`https://gemini-mcp.go.altare.global/mcp` with the header
+`Authorization: Bearer <MCP_TOKEN>` instead of putting the token in
+the URL.
 
 ## Known limitations
 

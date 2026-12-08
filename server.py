@@ -5,11 +5,17 @@ Auth      : static bearer token from env MCP_TOKEN
             (FastMCP StaticTokenVerifier). Clients send
             `Authorization: Bearer <MCP_TOKEN>`.
 
-NOTE on ChatGPT: ChatGPT's developer-mode connector UI expects an OAuth 2.1
-flow and does not offer a static-header field (see research.md §6). This
-bearer setup works today with generic MCP clients (Claude, Cursor, FastMCP
-client, mcp-remote). Connecting ChatGPT itself may require adding an OAuth
-provider in front — flagged as an open item, not silently assumed.
+NOTE on ChatGPT: ChatGPT's custom-MCP registration UI offers only
+"No authentication" or "OAuth" — there is NO field for a static
+bearer token. So ChatGPT is registered with auth "none" and the
+token embedded in the URL (/mcp?token=<MCP_TOKEN>);
+QueryTokenAuthMiddleware below turns that query token into the
+usual bearer header before FastMCP's verifier sees the request.
+Clients that can send headers (Claude, Cursor, FastMCP client,
+mcp-remote) use the plain bearer header instead. (An earlier
+research.md §6 note worried an OAuth 2.1 flow would be required;
+the query-token route sidesteps that — the token still gates
+every request, it just travels in the URL instead of a header.)
 
 Env vars:
   MCP_TOKEN    (required) bearer token for the MCP endpoint
@@ -34,6 +40,7 @@ import base64
 import hmac
 import os
 from pathlib import Path
+from urllib.parse import parse_qs
 
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
@@ -465,9 +472,53 @@ async def vnc_websockify(websocket: WebSocket) -> None:
                    f"up={counters['up']}B down={counters['down']}B")
 
 
+class QueryTokenAuthMiddleware:
+    """ASGI wrapper: also accept the MCP token as a ?token= query param.
+
+    WHY: ChatGPT's custom-MCP registration UI offers only "No
+    authentication" or "OAuth" — there is no field for a static
+    bearer token. The user therefore registers this server in
+    ChatGPT with authentication set to "none" and the token embedded
+    in the URL: https://.../mcp?token=<MCP_TOKEN>.
+
+    Behaviour: for HTTP requests that carry NO Authorization header
+    but a ?token= matching MCP_TOKEN (constant-time compare), inject
+    `Authorization: Bearer <MCP_TOKEN>` into the scope before the app
+    processes it, so FastMCP's StaticTokenVerifier sees the usual
+    header. A wrong ?token= injects nothing (the app 401s as usual);
+    a request that already has an Authorization header is passed
+    through untouched. WebSocket scopes are skipped — the /vnc
+    relay does its own ?token= gate. (The /vnc HTTP routes also pass
+    through here, but they already accept ?token= themselves, so
+    their behaviour is unchanged.)
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            headers = scope.get("headers", [])
+            has_auth = any(name.lower() == b"authorization"
+                           for name, _ in headers)
+            if not has_auth:
+                query = parse_qs(
+                    scope.get("query_string", b"").decode("utf-8", "ignore"))
+                query_token = query.get("token", [""])[0]
+                if query_token and hmac.compare_digest(query_token, TOKEN):
+                    scope = dict(scope)
+                    scope["headers"] = [
+                        *headers,
+                        (b"authorization",
+                         f"Bearer {TOKEN}".encode("latin-1")),
+                    ]
+        await self.app(scope, receive, send)
+
+
 def build_app():
     """The ASGI app: FastMCP streamable-HTTP (bearer auth intact) plus
-    the /vnc WebSocket relay routes appended to its router."""
+    the /vnc WebSocket relay routes appended to its router, wrapped
+    in QueryTokenAuthMiddleware (see its docstring)."""
     app = mcp.http_app(path="/mcp", transport="streamable-http")
     app.router.routes.append(
         WebSocketRoute("/vnc/websockify", vnc_websockify))
@@ -476,7 +527,7 @@ def build_app():
     # ever leaves a client asking for plain /websockify.
     app.router.routes.append(
         WebSocketRoute("/websockify", vnc_websockify))
-    return app
+    return QueryTokenAuthMiddleware(app)
 
 
 if __name__ == "__main__":
