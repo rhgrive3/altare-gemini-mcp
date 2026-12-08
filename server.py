@@ -28,6 +28,8 @@ Env vars:
   PORT         listen port (default 8000; Altare injects its own)
   HEADLESS     "1" (default) or "0" for the headed/noVNC handover mode
   UPLOAD_DIR   where gemini_upload_file may read files from (default /data/files)
+  JOBS_FILE    jobs-ledger path (default /data/jobs.json — under the
+               data folder so send/state history survives redeploys)
   NOVNC_DIR    noVNC static files (default /opt/novnc, baked into the image)
 
 Login handover: browser_login_start(account) puts THAT account's
@@ -68,6 +70,7 @@ from gemini_driver import (
     LoginRequired,
     sanitize_account_label,
 )
+from jobs_ledger import JobsLedger
 
 TOKEN = os.environ.get("MCP_TOKEN", "")
 if not TOKEN:
@@ -76,6 +79,7 @@ if not TOKEN:
 PROFILE_DIR = os.environ.get("PROFILE_DIR", "/data/profile")
 ACCOUNTS_DIR = os.environ.get("ACCOUNTS_DIR", "/data/profiles")
 UPLOAD_DIR = os.environ.get("UPLOAD_DIR", "/data/files")
+JOBS_FILE = os.environ.get("JOBS_FILE", "/data/jobs.json")
 PORT = int(os.environ.get("PORT", "8000"))
 HEADLESS = os.environ.get("HEADLESS", "1") != "0"
 NOVNC_DIR = Path(os.environ.get("NOVNC_DIR", "/opt/novnc"))
@@ -95,10 +99,48 @@ registry = DriverRegistry(accounts_dir=ACCOUNTS_DIR,
 # launched). Everything else should go through the registry with an
 # explicit account label.
 driver = registry.get("default")
+# Jobs ledger (send/state history on disk; see jobs_ledger.py).
+# Recording is best-effort by design — a ledger failure never fails
+# the operation it records.
+ledger = JobsLedger(JOBS_FILE)
 
 
 def _err(exc: Exception) -> dict:
     return {"error": type(exc).__name__, "detail": str(exc)}
+
+
+def _record_send(label: str, requested_chat_id: str, text: str,
+                 task_mode: bool, model: str | None,
+                 result: dict | None = None,
+                 error: Exception | None = None) -> None:
+    """Best-effort jobs-ledger write for one send attempt. A send
+    that returned without a chat id is recorded as
+    "send_unconfirmed" (retryable); a raised send as "error"."""
+    try:
+        if error is not None:
+            cid = requested_chat_id if requested_chat_id != "new" \
+                else None
+            ledger.record_send(
+                label, cid, text, task_mode, model, "error",
+                error=f"{type(error).__name__}: {error}")
+            return
+        state = (result or {}).get("state") or "unknown"
+        if state == "unknown":
+            state = "send_unconfirmed"
+        ledger.record_send(label, (result or {}).get("chat_id"),
+                           text, task_mode, model, state)
+    except Exception:  # noqa: BLE001 - the ledger never fails a send
+        pass
+
+
+def _record_state(label: str, chat_id: str, result: dict) -> None:
+    """Best-effort jobs-ledger update from a get_state result."""
+    try:
+        ledger.update_state(label, chat_id,
+                            result.get("state", "unknown"),
+                            latest_reply=result.get("latest_reply"))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -303,26 +345,39 @@ async def gemini_send_prompt(chat_id: str, text: str,
     model: model label to select in the picker (default "Neon";
            pass "" to leave the current selection unchanged).
     Returns the resolved chat_id and state ("generating" right after send).
+    Every attempt (success, unconfirmed, or raised) is recorded in
+    the jobs ledger — see gemini_get_jobs / gemini_retry.
     """
     try:
         label = sanitize_account_label(account)
-        result = await registry.get(label).send_prompt(
-            chat_id, text, task_mode=task_mode, model=model or None)
-        return {"account": label, **result}
-    except LoginRequired as exc:
-        return _err(exc)
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
+    try:
+        result = await registry.get(label).send_prompt(
+            chat_id, text, task_mode=task_mode, model=model or None)
+    except LoginRequired as exc:
+        _record_send(label, chat_id, text, task_mode, model or None,
+                     error=exc)
+        return _err(exc)
+    except Exception as exc:  # noqa: BLE001
+        _record_send(label, chat_id, text, task_mode, model or None,
+                     error=exc)
+        return _err(exc)
+    _record_send(label, chat_id, text, task_mode, model or None,
+                 result=result)
+    return {"account": label, **result}
 
 
 @mcp.tool
 async def gemini_get_state(chat_id: str,
                            account: str = "default") -> dict:
     """Return generating/finished state and the latest reply text of
-    a chat in one account."""
+    a chat in one account. The observation is also written to the
+    jobs ledger (see gemini_get_history)."""
     try:
         label = sanitize_account_label(account)
         result = await registry.get(label).get_state(chat_id)
+        _record_state(label, chat_id, result)
         return {"account": label, **result}
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
@@ -382,6 +437,47 @@ async def gemini_screenshot(chat_id: str,
         return {"account": label, "chat_id": chat_id,
                 "mime": "image/png",
                 "data_base64": base64.b64encode(png).decode("ascii")}
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+
+
+# ---------------------------------------------------------------------------
+# Jobs ledger (send/state history, read from disk)
+# ---------------------------------------------------------------------------
+
+@mcp.tool
+async def gemini_get_jobs(account: str = "") -> dict:
+    """List recorded jobs from the jobs ledger (newest activity
+    first): every send this server attempted, with its account,
+    chat_id, prompt (truncated), task_mode, model, latest known
+    state, latest reply (truncated), and error if it failed.
+
+    Reads DISK only — it works while every browser is down. Pass
+    account="" (default) for all accounts, or one account label."""
+    try:
+        label = sanitize_account_label(account) if account else None
+        jobs = ledger.list_jobs(label)
+        return {"count": len(jobs), "jobs": jobs}
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+
+
+@mcp.tool
+async def gemini_get_history(account: str = "default",
+                             chat_id: str = "") -> dict:
+    """The recorded history for ONE chat from the jobs ledger: the
+    job record including its event list (state transitions with
+    timestamps). Reads DISK only. Returns {"found": false} when
+    this server never recorded anything for that chat — it does not
+    scrape the live UI."""
+    try:
+        label = sanitize_account_label(account)
+        job = ledger.get_history(label, chat_id)
+        if job is None:
+            return {"account": label, "chat_id": chat_id,
+                    "found": False,
+                    "note": "no ledger record for this chat"}
+        return {"account": label, "found": True, "job": job}
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 

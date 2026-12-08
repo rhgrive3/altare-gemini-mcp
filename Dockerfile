@@ -19,6 +19,7 @@ ENV PYTHONUNBUFFERED=1 \
     PROFILE_DIR=/data/profile \
     ACCOUNTS_DIR=/data/profiles \
     UPLOAD_DIR=/data/files \
+    JOBS_FILE=/data/jobs.json \
     NOVNC_DIR=/opt/novnc \
     PORT=8000
 
@@ -72,7 +73,7 @@ RUN apt-get update \
         apt-get install -y --no-install-recommends google-chrome-stable \
     && rm -rf /var/lib/apt/lists/*
 
-COPY server.py gemini_driver.py ./
+COPY server.py gemini_driver.py jobs_ledger.py ./
 COPY novnc/ /opt/novnc/
 
 # Chromium in a 4 GiB container: keep the browser's footprint small.
