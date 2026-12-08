@@ -30,6 +30,13 @@ Env vars:
   UPLOAD_DIR   where gemini_upload_file may read files from (default /data/files)
   JOBS_FILE    jobs-ledger path (default /data/jobs.json — under the
                data folder so send/state history survives redeploys)
+  MAX_BROWSERS cap on simultaneously running account browsers
+               (default 2 — the 4 GiB container cannot run more;
+               profiles on disk are unlimited). Before a launch
+               that would exceed the cap, the least-recently-used
+               IDLE browsers are closed (never one in login mode or
+               with a generating chat); results report any closures
+               as "closed_idle_browsers".
   NOVNC_DIR    noVNC static files (default /opt/novnc, baked into the image)
 
 Login handover: browser_login_start(account) puts THAT account's
@@ -107,6 +114,31 @@ ledger = JobsLedger(JOBS_FILE)
 
 def _err(exc: Exception) -> dict:
     return {"error": type(exc).__name__, "detail": str(exc)}
+
+
+def _with_launch_report(label: str, result):
+    """Merge the account driver's pending launch report into a
+    tool result: when this call's browser launch made the
+    MAX_BROWSERS cap close idle browsers of other accounts (or
+    proceeded despite a full house of busy browsers), the result
+    says so via "closed_idle_browsers" / "browser_cap_warning".
+    A no-op when the launch closed nothing. Never fails the tool:
+    reporting is best-effort."""
+    if not isinstance(result, dict):
+        return result
+    try:
+        report = registry.get(label).consume_launch_report()
+    except Exception:  # noqa: BLE001
+        return result
+    if not report:
+        return result
+    merged = dict(result)
+    if report.get("closed_idle_browsers"):
+        merged["closed_idle_browsers"] = \
+            report["closed_idle_browsers"]
+    if report.get("browser_cap_warning"):
+        merged["browser_cap_warning"] = report["browser_cap_warning"]
+    return merged
 
 
 def _record_send(label: str, requested_chat_id: str, text: str,
@@ -307,7 +339,7 @@ async def browser_recover(account: str = "default") -> dict:
     try:
         label = sanitize_account_label(account)
         result = await registry.get(label).recover()
-        return {"account": label, **result}
+        return _with_launch_report(label, {"account": label, **result})
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
@@ -367,7 +399,7 @@ async def browser_page_info(account: str = "default") -> dict:
     try:
         label = sanitize_account_label(account)
         result = await registry.get(label).page_info()
-        return {"account": label, **result}
+        return _with_launch_report(label, {"account": label, **result})
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
@@ -392,7 +424,7 @@ async def browser_probe(selector: str = "", text: str = "",
             selector=selector or None, text=text or None,
             contains=contains, chat_id=chat_id or None,
             limit=limit)
-        return {"account": label, **result}
+        return _with_launch_report(label, {"account": label, **result})
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
@@ -408,7 +440,7 @@ async def gemini_new_chat(account: str = "default") -> dict:
     try:
         label = sanitize_account_label(account)
         result = await registry.get(label).new_chat()
-        return {"account": label, **result}
+        return _with_launch_report(label, {"account": label, **result})
     except LoginRequired as exc:
         return _err(exc)
     except Exception as exc:  # noqa: BLE001
@@ -423,7 +455,7 @@ async def gemini_list_chats(account: str = "default") -> dict:
     try:
         label = sanitize_account_label(account)
         result = await registry.get(label).list_chats()
-        return {"account": label, **result}
+        return _with_launch_report(label, {"account": label, **result})
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
@@ -436,7 +468,7 @@ async def gemini_switch_chat(chat_id: str,
     try:
         label = sanitize_account_label(account)
         result = await registry.get(label).switch_chat(chat_id)
-        return {"account": label, **result}
+        return _with_launch_report(label, {"account": label, **result})
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
@@ -477,7 +509,7 @@ async def gemini_send_prompt(chat_id: str, text: str,
         return _err(exc)
     _record_send(label, chat_id, text, task_mode, model or None,
                  result=result)
-    return {"account": label, **result}
+    return _with_launch_report(label, {"account": label, **result})
 
 
 @mcp.tool
@@ -490,7 +522,7 @@ async def gemini_get_state(chat_id: str,
         label = sanitize_account_label(account)
         result = await registry.get(label).get_state(chat_id)
         _record_state(label, chat_id, result)
-        return {"account": label, **result}
+        return _with_launch_report(label, {"account": label, **result})
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
@@ -501,7 +533,7 @@ async def gemini_stop(chat_id: str, account: str = "default") -> dict:
     try:
         label = sanitize_account_label(account)
         result = await registry.get(label).stop(chat_id)
-        return {"account": label, **result}
+        return _with_launch_report(label, {"account": label, **result})
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
@@ -550,7 +582,8 @@ async def gemini_upload_file(chat_id: str, path: str = "",
                           "content_base64+filename"}
     try:
         result = await registry.get(label).upload_file(chat_id, safe)
-        return {"account": label, **source, **result}
+        return _with_launch_report(
+            label, {"account": label, **source, **result})
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
@@ -573,10 +606,12 @@ async def gemini_download_latest(chat_id: str,
         result = await registry.get(label).download_latest(
             chat_id, UPLOAD_DIR)
         if not result.get("downloaded"):
-            return {"account": label, "chat_id": chat_id, **result}
+            return _with_launch_report(
+                label, {"account": label, "chat_id": chat_id, **result})
         packaged = _package_download(result["path"])
-        return {"account": label, "chat_id": chat_id,
-                "downloaded": True, **packaged}
+        return _with_launch_report(
+            label, {"account": label, "chat_id": chat_id,
+                    "downloaded": True, **packaged})
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
@@ -590,9 +625,10 @@ async def gemini_screenshot(chat_id: str,
     try:
         label = sanitize_account_label(account)
         png = await registry.get(label).screenshot(chat_id)
-        return {"account": label, "chat_id": chat_id,
-                "mime": "image/png",
-                "data_base64": base64.b64encode(png).decode("ascii")}
+        return _with_launch_report(
+            label, {"account": label, "chat_id": chat_id,
+                    "mime": "image/png",
+                    "data_base64": base64.b64encode(png).decode("ascii")})
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
@@ -712,11 +748,12 @@ async def gemini_retry(account: str = "default",
             _record_state(label, target_chat, state)
         except Exception:  # noqa: BLE001 - state is best-effort here
             state = None
-        return {"account": label, "retried": False,
-                "reason": "already_present", "job": job,
-                "current_state": state,
-                "note": "the prompt is already in the chat; "
-                        "nothing was resent"}
+        return _with_launch_report(
+            label, {"account": label, "retried": False,
+                    "reason": "already_present", "job": job,
+                    "current_state": state,
+                    "note": "the prompt is already in the chat; "
+                            "nothing was resent"})
     try:
         result = await drv.send_prompt(
             target_chat, prompt,
@@ -731,8 +768,9 @@ async def gemini_retry(account: str = "default",
     _record_send(label, target_chat, prompt,
                  bool(job.get("task_mode")), job.get("model"),
                  result=result)
-    return {"account": label, "retried": True, "job": job,
-            "prompt_may_be_truncated": truncated, **result}
+    return _with_launch_report(
+        label, {"account": label, "retried": True, "job": job,
+                "prompt_may_be_truncated": truncated, **result})
 
 
 # ---------------------------------------------------------------------------
@@ -749,7 +787,7 @@ async def gemini_get_models(account: str = "default") -> dict:
     try:
         label = sanitize_account_label(account)
         result = await registry.get(label).get_models()
-        return {"account": label, **result}
+        return _with_launch_report(label, {"account": label, **result})
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
@@ -763,7 +801,7 @@ async def gemini_get_limits(account: str = "default") -> dict:
     try:
         label = sanitize_account_label(account)
         result = await registry.get(label).get_limits()
-        return {"account": label, **result}
+        return _with_launch_report(label, {"account": label, **result})
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
@@ -819,9 +857,10 @@ async def _batch_send_one(index: int, item) -> dict:
                 **_err(exc)}
     _record_send(label, chat_id, text, task_mode, model or None,
                  result=result)
-    return {"index": index, "account": label, "ok": True,
-            "chat_id": result.get("chat_id"),
-            "state": result.get("state"), "result": result}
+    return _with_launch_report(
+        label, {"index": index, "account": label, "ok": True,
+                "chat_id": result.get("chat_id"),
+                "state": result.get("state"), "result": result})
 
 
 async def _run_batch(items: list, send_one) -> list[dict]:
@@ -870,7 +909,7 @@ async def _state_for(label: str, chat_id: str) -> dict:
     the state source for wait_any / batch_get_state."""
     result = await registry.get(label).get_state(chat_id)
     _record_state(label, chat_id, result)
-    return result
+    return _with_launch_report(label, result)
 
 
 async def _wait_any(state_fn, targets: list, timeout_seconds,
@@ -994,7 +1033,8 @@ async def gemini_get_agents(account: str = "default",
     try:
         label = sanitize_account_label(account)
         result = await registry.get(label).get_agents(chat_id)
-        return {"account": label, "chat_id": chat_id, **result}
+        return _with_launch_report(
+            label, {"account": label, "chat_id": chat_id, **result})
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 

@@ -148,6 +148,7 @@ the `raw_texts` of a live running Task chat.
 | `ACCOUNTS_DIR` | no | `/data/profiles` | Base dir for per-account profiles: account `<label>` lives at `ACCOUNTS_DIR/<label>` (the default account uses it only once `ACCOUNTS_DIR/default` exists — until then it resolves to `PROFILE_DIR`). **Must be inside the data folder.** |
 | `UPLOAD_DIR` | no | `/data/files` | Only files under here can be attached via `gemini_upload_file`; content uploads are written here and downloads land here too. |
 | `JOBS_FILE` | no | `/data/jobs.json` | Jobs ledger path (send/state history per account+chat). **Must be inside the data folder** to survive redeploys. |
+| `MAX_BROWSERS` | no | `2` | Cap on simultaneously running account browsers. Before a launch that would exceed the cap, the least-recently-used **idle** browsers are closed (a browser in login mode or with a generating chat is never closed; if all are busy the launch proceeds with a `browser_cap_warning`). Profiles on disk are unlimited — only *running* browsers are capped. Tool results report closures as `closed_idle_browsers`. |
 | `PORT` | no | `8000` | Listen port (Altare injects its own for Docker Apps). |
 | `HEADLESS` | no | `1` | `0` = headed mode for the login handover (with noVNC, below). |
 | `BROWSER_CHANNEL` | no | `chrome` | Browser binary: real Google Chrome (installed in the image) — Google sign-in blocks Playwright's bundled Chromium. `chromium` = bundled Chromium fallback. One profile must never mix the two. |
@@ -260,10 +261,25 @@ selectable per tool call via the `account` parameter:
 - **RAM.** The container has 4 GiB total. Browsers launch
   **lazily** — an account's Chromium starts only on its first real
   operation, never all at once — and each running browser costs
-  roughly 0.5–1 GiB. Two or three accounts in parallel are fine;
-  a dozen are not. `accounts_overview()` and `browser_status()`
+  roughly 0.5–1 GiB. `accounts_overview()` and `browser_status()`
   never launch a browser just to report state, and restarting the
   app releases all browsers (profiles/logins persist on disk).
+- **Concurrent-browser cap (`MAX_BROWSERS`, default 2).** The
+  number of accounts (profiles) on disk is unlimited, but only
+  ~2 browsers can *run* at once in 4 GiB — a third concurrent
+  Chrome died live with `pthread_create: Resource temporarily
+  unavailable`. Before any launch (a tool's headless launch, or
+  `browser_login_start`'s headed one) that would exceed the cap,
+  the registry closes the least-recently-used **idle** browsers
+  until there is room. Idle means: not in login mode and no chat
+  generating — busy browsers are never closed, and if every other
+  browser is busy the launch proceeds anyway with a
+  `browser_cap_warning` in the result (never a deadlock or a
+  refusal). Closures are reported as `closed_idle_browsers` in the
+  launching call's result; a closed account's profile and login
+  persist on disk and it relaunches lazily on its next use. So the
+  practical ceiling is: unlimited logged-in accounts stored, ~2
+  browsers actually running at any moment.
 
 ## Connecting from ChatGPT
 
@@ -296,9 +312,9 @@ the URL.
   is unconfirmed; `set_task_mode` reports a warning instead of faking
   success when the control isn't found.
 - `gemini_download_latest` is a stub (link listing only).
-- 4 GiB RAM fits the server plus a few account browsers; each
-  running account's Chromium costs roughly 0.5–1 GiB (see
-  "Multiple Google accounts"). The driver keeps one page per chat
+- 4 GiB RAM fits the server plus ~2 running account browsers
+  (`MAX_BROWSERS`, see "Multiple Google accounts"); each
+  running account's Chromium costs roughly 0.5–1 GiB. The driver keeps one page per chat
   id per account — restart via `browser_recover(account)` if an
   account's memory grows.
 - Redeploying the Docker image wipes everything outside `/data`.

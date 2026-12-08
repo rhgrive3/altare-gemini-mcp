@@ -237,6 +237,23 @@ def resolve_profile_dir(label: str, accounts_dir: str,
     return new_default
 
 
+def parse_max_browsers(raw: str | None) -> int:
+    """MAX_BROWSERS env value -> concurrent-browser cap.
+
+    Default 2 (the 4 GiB container fits the server plus ~2 account
+    browsers; a third concurrent Chrome died live with
+    "pthread_create: Resource temporarily unavailable"). Junk or
+    missing values fall back to the default; values below 1 clamp
+    to 1 — a cap of 0 would make every launch impossible."""
+    if raw is None:
+        return 2
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return 2
+    return max(1, value)
+
+
 def discover_account_labels(accounts_dir: str) -> list[str]:
     """All account labels known on disk: "default" (always — it
     resolves to the legacy dir or a fresh dir) plus every validly
@@ -733,6 +750,18 @@ class GeminiDriver:
         self._lock = asyncio.Lock()
         self._login_mode = False
         self._xvnc_proc: asyncio.subprocess.Process | None = None
+        # Account label, set by DriverRegistry when it creates the
+        # driver (None for a standalone driver).
+        self.account_label: str | None = None
+        # Optional async launch guard installed by DriverRegistry:
+        # start() awaits it immediately before a real launch (never
+        # when the browser is already up) so the registry can
+        # enforce the concurrent-browser cap (MAX_BROWSERS). It
+        # returns a launch-report dict ({"closed_idle_browsers":
+        # [...], maybe "browser_cap_warning": ...}) or None; the
+        # report is kept for consume_launch_report().
+        self.launch_guard = None
+        self._launch_report: dict | None = None
 
     @property
     def is_running(self) -> bool:
@@ -756,6 +785,21 @@ class GeminiDriver:
             return
         if headless is None:
             headless = self.headless
+        # Concurrent-browser cap: the registry's guard closes LRU
+        # idle browsers of OTHER accounts to make room for this
+        # launch (or reports that everyone is busy and the launch
+        # proceeds anyway). A guard failure must never block a
+        # launch — the cap is resource hygiene, not a gate.
+        if self.launch_guard is not None:
+            try:
+                report = await self.launch_guard(self)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[browser-cap] launch guard failed for "
+                      f"{self.account_label!r}: {exc!r}; launching "
+                      "anyway", flush=True)
+                report = None
+            if report:
+                self._note_launch_report(report)
         os.makedirs(self.profile_dir, exist_ok=True)
         self._pw = await async_playwright().start()
         launch_kwargs: dict = {}
@@ -823,6 +867,55 @@ class GeminiDriver:
             await self._pw.stop()
             self._pw = None
         self._chats.clear()
+
+    # -- launch reports (browser-cap enforcement) ----------------------
+
+    def _note_launch_report(self, report: dict) -> None:
+        """Merge a launch report into the pending one. Reports
+        accumulate across the several launches a single tool call
+        can trigger (e.g. login_start's sweep-and-retry): closed
+        labels append, deduplicated, in order; the newest cap
+        warning wins."""
+        if self._launch_report is None:
+            self._launch_report = {"closed_idle_browsers": []}
+        closed = self._launch_report["closed_idle_browsers"]
+        for name in report.get("closed_idle_browsers") or []:
+            if name not in closed:
+                closed.append(name)
+        if report.get("browser_cap_warning"):
+            self._launch_report["browser_cap_warning"] = \
+                report["browser_cap_warning"]
+
+    def consume_launch_report(self) -> dict | None:
+        """Return (and clear) the pending launch report, or None
+        when no launch since the last consume closed anything or
+        raised a cap warning. Reports with neither are dropped."""
+        report, self._launch_report = self._launch_report, None
+        if not report:
+            return None
+        if not report.get("closed_idle_browsers") \
+                and not report.get("browser_cap_warning"):
+            return None
+        return report
+
+    async def is_idle(self) -> bool:
+        """True when the registry's cap enforcement may close this
+        browser: it is running, NOT in login mode, and no open chat
+        is currently generating. Anything unverifiable (a chat page
+        that errors the generation check) counts as BUSY — the cap
+        never closes a browser it cannot prove idle."""
+        if self._ctx is None or self._login_mode:
+            return False
+        for session in self._chats.values():
+            page = session.page
+            try:
+                if page.is_closed():
+                    continue
+                if await self._is_generating(page):
+                    return False
+            except Exception:  # noqa: BLE001 - unverifiable = busy
+                return False
+        return True
 
     async def recover(self) -> dict:
         """Restart the browser context, keeping the same profile dir."""
@@ -2158,19 +2251,46 @@ class DriverRegistry:
     login mode at a time; login_start/login_done here enforce that
     with a clear LoginInProgress error instead of letting two
     handovers fight over the display.
+
+    Concurrent-browser cap (MAX_BROWSERS, default 2): profiles on
+    disk are unlimited, but the 4 GiB / 125%-CPU container cannot
+    run many Chromes at once — a third concurrent launch died live
+    (2026-12-08) with "pthread_create: Resource temporarily
+    unavailable" and then a 120 s launch timeout. Every driver the
+    registry creates gets a launch guard (see
+    GeminiDriver.launch_guard): before any launch — headless via a
+    tool, or headed via login_start — _enforce_browser_cap closes
+    least-recently-used IDLE browsers until there is room. A
+    browser in login mode or with a generating chat is NEVER
+    closed; if every other browser is busy the launch proceeds
+    anyway with a warning in its result (no deadlock, no refusal).
+    Closed accounts keep their profile on disk and relaunch lazily
+    on next use.
     """
 
     def __init__(self, accounts_dir: str, legacy_profile_dir: str,
                  headless: bool = True,
-                 browser_channel: str | None = None) -> None:
+                 browser_channel: str | None = None,
+                 max_browsers: int | None = None) -> None:
         self.accounts_dir = accounts_dir
         self.legacy_profile_dir = legacy_profile_dir
         self.headless = headless
         self.browser_channel = browser_channel
+        if max_browsers is None:
+            max_browsers = parse_max_browsers(
+                os.environ.get("MAX_BROWSERS"))
+        self.max_browsers = max(1, int(max_browsers))
         self._drivers: dict[str, GeminiDriver] = {}
         self._profile_dirs: dict[str, str] = {}
         self._login_account: str | None = None
         self._login_lock = asyncio.Lock()
+        # Last tool-call time per account label, for the cap's LRU
+        # choice. Updated by get() (every account tool routes
+        # through it) and by the cap guard for the launching
+        # account. Pure reporting (snapshot/overview) does NOT
+        # touch, so merely looking at the accounts never reshuffles
+        # the eviction order.
+        self._last_used: dict[str, float] = {}
 
     # -- lookup --------------------------------------------------------
 
@@ -2185,9 +2305,17 @@ class DriverRegistry:
                 label, self.accounts_dir, self.legacy_profile_dir)
         return self._profile_dirs[label]
 
+    def touch(self, label: str | None = None) -> None:
+        """Mark an account as used *now* (the LRU clock for the
+        browser cap)."""
+        self._last_used[sanitize_account_label(label)] = time.time()
+
     def get(self, label: str | None = None) -> GeminiDriver:
         """The driver for an account — created on first use, but its
-        browser is NOT launched until an operation needs it."""
+        browser is NOT launched until an operation needs it. Every
+        get() also touches the account's last-used time: account
+        tools all route through here, so "last used" means "last
+        tool call"."""
         label = sanitize_account_label(label)
         driver = self._drivers.get(label)
         if driver is None:
@@ -2196,8 +2324,76 @@ class DriverRegistry:
                 headless=self.headless,
                 browser_channel=self.browser_channel)
             driver.account_label = label  # for logs/debugging
+            driver.launch_guard = self._enforce_browser_cap
             self._drivers[label] = driver
+        self.touch(label)
         return driver
+
+    # -- concurrent-browser cap -----------------------------------------
+
+    async def _lru_idle_candidate(self, labels: list[str],
+                                  blocked: set[str]) -> str | None:
+        """The least-recently-used label in `labels` whose browser
+        is provably idle, or None. The account in login handover is
+        never a candidate (on top of its driver's own login-mode
+        flag, which is_idle already checks)."""
+        for name in sorted(labels,
+                           key=lambda n: self._last_used.get(n, 0.0)):
+            if name in blocked or name == self._login_account:
+                continue
+            driver = self._drivers.get(name)
+            if driver is None or not driver.is_running:
+                continue
+            if await driver.is_idle():
+                return name
+        return None
+
+    async def _enforce_browser_cap(self,
+                                   launching: GeminiDriver) -> dict | None:
+        """Launch guard installed on every registry driver (see
+        GeminiDriver.launch_guard): runs inside start() immediately
+        before `launching`'s browser actually launches. Closes LRU
+        idle browsers of OTHER accounts until the running count
+        leaves room under the cap, and returns the launch report
+        for the launching driver's result. When every other browser
+        is busy (login mode / generating / unclosable), the launch
+        proceeds anyway — the report then carries
+        "browser_cap_warning" instead of a refusal."""
+        label = launching.account_label
+        if label is not None:
+            self.touch(label)
+        others = [name for name in self.running_labels()
+                  if name != label]
+        closed: list[str] = []
+        blocked: set[str] = set()
+        warning: str | None = None
+        while len(others) - len(closed) >= self.max_browsers:
+            candidate = await self._lru_idle_candidate(others, blocked)
+            if candidate is None:
+                warning = (
+                    f"browser cap MAX_BROWSERS={self.max_browsers} "
+                    "reached and every other running browser is "
+                    "busy (login mode or generating); launching "
+                    f"{label!r} anyway — expect memory/thread "
+                    "pressure in this 4 GiB container.")
+                break
+            print(f"[browser-cap] closing idle browser "
+                  f"{candidate!r} (least recently used) to make "
+                  f"room for {label!r}", flush=True)
+            try:
+                await self._drivers[candidate].close()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[browser-cap] closing {candidate!r} failed: "
+                      f"{exc!r}; treating it as busy", flush=True)
+                blocked.add(candidate)
+                continue
+            closed.append(candidate)
+        if not closed and warning is None:
+            return None
+        report: dict = {"closed_idle_browsers": closed}
+        if warning is not None:
+            report["browser_cap_warning"] = warning
+        return report
 
     def known_labels(self) -> list[str]:
         """Labels discovered on disk (profiles dir) plus every label
@@ -2262,15 +2458,27 @@ class DriverRegistry:
                     "login mode — finish it with browser_login_done "
                     f"before starting a handover for {label!r} (the "
                     "VNC login screen is single).")
-            result = await self.get(label).login_start()
+            driver = self.get(label)
+            result = await driver.login_start()
             self._login_account = label
+            # Surface any browsers the cap closed to make room for
+            # the headed launch (see _enforce_browser_cap).
+            launch_report = driver.consume_launch_report()
+            if launch_report:
+                if launch_report.get("closed_idle_browsers"):
+                    result["closed_idle_browsers"] = \
+                        launch_report["closed_idle_browsers"]
+                if launch_report.get("browser_cap_warning"):
+                    result["browser_cap_warning"] = \
+                        launch_report["browser_cap_warning"]
             # Resource contention is a real failure factor here
             # (a headed launch timed out at 180s while two other
             # accounts' browsers were up): surface how many OTHER
-            # accounts' browsers are running, so the caller can see
-            # the contention instead of guessing. Other browsers are
-            # NEVER closed automatically — their accounts may be
-            # mid-work.
+            # accounts' browsers are still running, so the caller
+            # can see the remaining contention instead of guessing.
+            # The browser cap will already have closed the idle
+            # ones (see closed_idle_browsers above); browsers still
+            # up here are busy ones, which are never closed.
             others = [name for name in self.running_labels()
                       if name != label]
             result["other_browsers_up"] = len(others)
@@ -2299,6 +2507,17 @@ class DriverRegistry:
                     f"the login handover in progress is for account "
                     f"{self._login_account!r}, not {label!r}; finish "
                     "that one first.")
-            result = await self.get(label).login_done()
+            driver = self.get(label)
+            result = await driver.login_done()
             self._login_account = None
+            # login_done relaunches the headless browser — surface
+            # any browsers the cap closed to make room for it.
+            launch_report = driver.consume_launch_report()
+            if launch_report:
+                if launch_report.get("closed_idle_browsers"):
+                    result["closed_idle_browsers"] = \
+                        launch_report["closed_idle_browsers"]
+                if launch_report.get("browser_cap_warning"):
+                    result["browser_cap_warning"] = \
+                        launch_report["browser_cap_warning"]
             return {"account": label, **result}
