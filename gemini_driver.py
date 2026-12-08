@@ -47,8 +47,10 @@ GEMINI_APP = GEMINI_BASE + "/app"
 # The prompt input is a contenteditable rich-textarea in the Gemini app.
 # UNVERIFIED
 SEL_PROMPT_INPUT = 'rich-textarea div[contenteditable="true"], div[role="textbox"][aria-label]'
-# Send button next to the input. UNVERIFIED
-SEL_SEND_BUTTON = 'button[aria-label*="Send"], button.send-button'
+# Send button next to the input. The live UI is Japanese, so the aria
+# label is 送信; the English "Send" is kept for other locales.
+SEL_SEND_BUTTON = ('button[aria-label*="Send"], button[aria-label*="送信"], '
+                   'button.send-button')
 # Stop button shown while a response is generating. UNVERIFIED
 SEL_STOP_BUTTON = 'button[aria-label*="Stop"], button[aria-label*="停止"]'
 # Model picker (opens the model menu; "Neon" is a model codename used by
@@ -59,7 +61,10 @@ SEL_MODEL_PICKER = 'button[aria-label*="model"], [data-test-id="bard-mode-menu-b
 SEL_NEW_CHAT = 'a[aria-label*="New chat"], button[aria-label*="New chat"]'
 # Side-nav chat list entries (links to /app/<id>). UNVERIFIED
 SEL_CHAT_LIST_LINKS = 'nav a[href*="/app/"]'
-# Response containers; the last one is the latest reply. UNVERIFIED
+# Response containers. get_state() extracts replies with _RESPONSES_JS
+# (top-level <model-response> elements preferred, nested matches
+# dropped) rather than a bare locator over this union, which
+# double-counted nested nodes (model-response > message-content).
 SEL_RESPONSE = 'model-response, .model-response-text, message-content'
 # Sign-in affordances shown when logged out. Only VISIBLE matches count
 # — signed-in pages also contain hidden accounts.google.com links
@@ -98,11 +103,16 @@ SEL_FILE_INPUT = 'input[type="file"]'
 # landing page renders separate buttons whose exact visible text is
 # "Chat" and "Task" (the Chat/Task toggle), plus a mode picker button
 # whose aria-label starts with "Open mode picker" (observed:
-# "Open mode picker, currently Auto"). Still UNVERIFIED for the
-# logged-in flow — post-login testing must confirm the same buttons
-# exist on a fresh chat and that clicking "Task" actually switches the
-# chat into Task mode. This remains the most fragile part of the
-# automation.
+# "Open mode picker, currently Auto").
+# SUPERSEDED for the logged-in UI (2026-12-08, live test): on the
+# signed-in new-chat page the toggle sits UNDER the composer as two
+# pill labels — "Chat" as the selected pill, "Task" plain — and
+# `button:text-is("Task")` does NOT match them (they are not <button>
+# elements with that exact text). set_task_mode() therefore no longer
+# relies on these selectors: it finds the pills by exact visible text
+# via _TOGGLE_JS, reads a selection signature from both, clicks, and
+# only reports success when the signature afterwards shows the target
+# selected. These constants remain as documentation of the old guess.
 SEL_TASK_BUTTON = 'button:text-is("Task")'
 SEL_CHAT_BUTTON = 'button:text-is("Chat")'
 # The mode picker is NOT the model picker (see SEL_MODEL_PICKER): it
@@ -155,6 +165,129 @@ _WINDOW_SIZE_JS = """() => ({
   screen_width: window.screen.width,
   screen_height: window.screen.height,
 })"""
+
+
+# JS used by probe(): generic live-DOM diagnostic. Finds elements by
+# CSS selector, or by exact visible text (smallest elements only —
+# ancestors whose text merely aggregates a child's are dropped), and
+# returns structure for each match: tag, role, class, aria state, text,
+# bounding rect, visibility, and an outerHTML snippet. This is how the
+# UNVERIFIED selectors above get calibrated against the real DOM.
+_PROBE_JS = """({selector, text, contains, limit}) => {
+  const isVisible = (el) => {
+    const r = el.getBoundingClientRect();
+    if (!r || r.width === 0 || r.height === 0) return false;
+    const s = window.getComputedStyle(el);
+    return s.display !== 'none' && s.visibility !== 'hidden';
+  };
+  let nodes = [];
+  if (selector) {
+    try {
+      nodes = Array.from(document.querySelectorAll(selector));
+    } catch (e) {
+      return {error: 'bad selector: ' + e.message, matches: []};
+    }
+  } else if (text !== null && text !== undefined) {
+    for (const el of document.querySelectorAll('body *')) {
+      const t = ((el.innerText || '') + '').trim();
+      if (contains ? t.includes(text) : t === text) nodes.push(el);
+    }
+    nodes = nodes.filter(
+      n => !nodes.some(m => m !== n && n.contains(m)));
+  }
+  return {error: null, matches: nodes.slice(0, limit).map(el => {
+    const r = el.getBoundingClientRect();
+    return {
+      tag: el.tagName.toLowerCase(),
+      role: el.getAttribute('role'),
+      class: (el.getAttribute('class') || '').slice(0, 200),
+      aria_label: el.getAttribute('aria-label'),
+      aria_selected: el.getAttribute('aria-selected'),
+      aria_pressed: el.getAttribute('aria-pressed'),
+      text: ((el.innerText || '') + '').trim().slice(0, 120),
+      rect: {x: Math.round(r.x), y: Math.round(r.y),
+             width: Math.round(r.width), height: Math.round(r.height)},
+      visible: isVisible(el),
+      outer_html: (el.outerHTML || '').slice(0, 500),
+    };
+  })};
+}"""
+
+
+# JS used by get_state(): the texts of all model responses on the page,
+# in DOM order. Prefers top-level <model-response> elements; nested
+# matches (a message-content inside a model-response) are dropped so
+# one reply is never counted twice.
+_RESPONSES_JS = """() => {
+  const isVisible = (el) => {
+    const r = el.getBoundingClientRect();
+    if (!r || r.width === 0 || r.height === 0) return false;
+    const s = window.getComputedStyle(el);
+    return s.display !== 'none' && s.visibility !== 'hidden';
+  };
+  let nodes = Array.from(document.querySelectorAll('model-response'));
+  if (!nodes.length)
+    nodes = Array.from(document.querySelectorAll('.model-response-text'));
+  if (!nodes.length)
+    nodes = Array.from(document.querySelectorAll('message-content'));
+  nodes = nodes.filter(
+    n => !nodes.some(m => m !== n && m.contains(n)));
+  return nodes.filter(isVisible)
+              .map(n => ((n.innerText || '') + '').trim());
+}"""
+
+
+# JS used by set_task_mode(): find the Chat/Task toggle pill by its
+# exact visible text. The signed-in UI renders the toggle under the
+# composer as pill labels that are NOT <button> elements, so this
+# works structurally: take the smallest visible element whose text is
+# exactly the label, climb to the pill root (the outermost ancestor
+# whose text is still exactly the label — the next ancestor up is the
+# segmented container holding BOTH pills), tag the pill root with
+# data-gemini-toggle="<label>" so Playwright can click it, and return
+# a selection signature read from the pill root (aria state, data
+# state, computed background/font) for before/after verification.
+_TOGGLE_JS = """(label) => {
+  const isVisible = (el) => {
+    const r = el.getBoundingClientRect();
+    if (!r || r.width === 0 || r.height === 0) return false;
+    const s = window.getComputedStyle(el);
+    return s.display !== 'none' && s.visibility !== 'hidden';
+  };
+  const area = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.width * r.height;
+  };
+  const matches = [];
+  for (const el of document.querySelectorAll('body *')) {
+    if (!isVisible(el)) continue;
+    if (((el.innerText || '') + '').trim() === label) matches.push(el);
+  }
+  if (!matches.length) return null;
+  matches.sort((a, b) => area(a) - area(b));
+  let root = matches[0];
+  while (root.parentElement &&
+         ((root.parentElement.innerText || '') + '').trim() === label &&
+         isVisible(root.parentElement)) {
+    root = root.parentElement;
+  }
+  for (const el of document.querySelectorAll('[data-gemini-toggle]'))
+    el.removeAttribute('data-gemini-toggle');
+  root.setAttribute('data-gemini-toggle', label);
+  const s = window.getComputedStyle(root);
+  return {
+    tag: root.tagName.toLowerCase(),
+    role: root.getAttribute('role'),
+    class: (root.getAttribute('class') || '').slice(0, 200),
+    aria_selected: root.getAttribute('aria-selected'),
+    aria_pressed: root.getAttribute('aria-pressed'),
+    aria_checked: root.getAttribute('aria-checked'),
+    data_state: root.getAttribute('data-state'),
+    bg: s.backgroundColor,
+    color: s.color,
+    font_weight: s.fontWeight,
+  };
+}"""
 
 
 class LoginRequired(RuntimeError):
@@ -767,6 +900,30 @@ class GeminiDriver:
             "elements": data.get("elements", []),
         }
 
+    async def probe(self, selector: str | None = None,
+                    text: str | None = None, contains: bool = False,
+                    chat_id: str | None = None,
+                    limit: int = 20) -> dict:
+        """Generic live-DOM diagnostic for selector calibration.
+
+        Finds elements by CSS `selector`, or by exact visible `text`
+        (substring when `contains` is true), on the current main page —
+        or on the page for `chat_id` when given — and returns each
+        match's tag, role, class, aria state, text, bounding rect,
+        visibility, and an outerHTML snippet.
+        """
+        if chat_id:
+            page = await self._page_for(chat_id)
+        else:
+            await self.start()
+            page = await self._any_page()
+        data = await page.evaluate(
+            _PROBE_JS,
+            {"selector": selector, "text": text,
+             "contains": contains, "limit": limit})
+        return {"url": page.url, "error": data.get("error"),
+                "matches": data.get("matches", [])}
+
     # -- chat operations ---------------------------------------------------
 
     async def new_chat(self) -> dict:
@@ -841,32 +998,113 @@ class GeminiDriver:
         return {"chat_id": chat_id, "url": page.url,
                 "title": await page.title()}
 
+    async def _toggle_signature(self, page: Page,
+                                label: str) -> dict | None:
+        """Find the Chat/Task pill by exact visible text (tagging it
+        with data-gemini-toggle for clicking) and return its selection
+        signature, or None when no such pill is on the page."""
+        try:
+            return await page.evaluate(_TOGGLE_JS, label)
+        except Exception:  # noqa: BLE001 - no evidence is a result too
+            return None
+
+    @staticmethod
+    def _signature_selected(sig: dict | None) -> bool | None:
+        """Interpret one pill signature: True/False when an explicit
+        state attribute says so, else None (fall back to comparing the
+        pair's computed styles)."""
+        if not sig:
+            return None
+        for key in ("aria_selected", "aria_pressed", "aria_checked"):
+            value = sig.get(key)
+            if value is not None:
+                return value == "true"
+        data_state = (sig.get("data_state") or "").lower()
+        if data_state:
+            return data_state in ("active", "selected", "checked",
+                                  "on", "true")
+        return None
+
+    @classmethod
+    def _selected_label(cls, sigs: dict) -> str | None:
+        """Which of {"Chat", "Task"} is currently selected, from both
+        pills' signatures. Explicit aria/data state wins; otherwise
+        the selected pill is the one with a non-transparent background
+        (the unselected pill renders as plain text). None when the
+        evidence does not decide."""
+        states = {label: cls._signature_selected(sig)
+                  for label, sig in sigs.items()}
+        decided = [label for label, state in states.items() if state]
+        if len(decided) == 1:
+            return decided[0]
+        if all(state is None for state in states.values()):
+            def solid(sig: dict | None) -> bool:
+                bg = (sig or {}).get("bg") or ""
+                return bg not in ("", "transparent",
+                                  "rgba(0, 0, 0, 0)")
+            solids = [label for label, sig in sigs.items() if solid(sig)]
+            if len(solids) == 1:
+                return solids[0]
+        return None
+
     async def set_task_mode(self, page: Page, enabled: bool) -> dict:
         """Switch Gemini between Chat and Task mode on a chat page.
 
-        The toggle is a pair of buttons with exact visible text "Chat"
-        / "Task" — calibrated against the logged-out DOM on 2026-12-08,
-        still UNVERIFIED for the logged-in flow. This clicks the target
-        button when present and reports what it found instead of
-        pretending success.
+        The signed-in toggle is a pair of pill labels under the
+        composer (NOT <button> elements — the old button:text-is
+        selector never matched). This finds both pills by exact
+        visible text, reads their selection signatures, clicks the
+        target only when it is not already selected, then re-reads
+        the signatures and reports task_mode ONLY when the after-state
+        verifiably shows the target selected. Anything less returns
+        task_mode=None with the evidence attached — never a guess.
         """
-        selector = SEL_TASK_BUTTON if enabled else SEL_CHAT_BUTTON
-        label = "Task" if enabled else "Chat"
-        toggle = page.locator(selector)
-        if await toggle.count() == 0:
-            return {"task_mode": None,
-                    "warning": f"{label!r} button not found; selector was "
-                               "calibrated on the logged-out DOM only — "
-                               "confirm the live logged-in DOM before "
-                               "relying on this."}
-        # TODO(live-dom): read which of Chat/Task is currently selected
-        # and only click when it differs from `enabled`.
-        await toggle.first.click()
+        target = "Task" if enabled else "Chat"
+        sigs_before = {label: await self._toggle_signature(page, label)
+                       for label in ("Chat", "Task")}
+        if sigs_before["Chat"] is None or sigs_before["Task"] is None:
+            return {"task_mode": None, "verified": False,
+                    "warning": "Chat/Task toggle pills not found by "
+                               "exact visible text on this page.",
+                    "evidence": {"before": sigs_before}}
+        selected_before = self._selected_label(sigs_before)
+        if selected_before == target:
+            return {"task_mode": enabled, "verified": True,
+                    "note": f"{target} was already selected; no click.",
+                    "evidence": {"before": sigs_before,
+                                 "selected_before": selected_before}}
+        # _toggle_signature tagged the target pill root; click it.
+        await self._toggle_signature(page, target)
+        pill = page.locator(f'[data-gemini-toggle="{target}"]')
+        if await pill.count() == 0:
+            return {"task_mode": None, "verified": False,
+                    "warning": "Toggle pill found by probe but its "
+                               "tagged locator vanished before click.",
+                    "evidence": {"before": sigs_before,
+                                 "selected_before": selected_before}}
+        await pill.first.click()
+        sigs_after = sigs_before
+        selected_after = selected_before
+        for _ in range(12):
+            await asyncio.sleep(0.5)
+            sigs_after = {label: await self._toggle_signature(page, label)
+                          for label in ("Chat", "Task")}
+            selected_after = self._selected_label(sigs_after)
+            if selected_after == target:
+                break
+        verified = selected_after == target
         result: dict = {
-            "task_mode": enabled,
-            "warning": "clicked the button calibrated on the logged-out "
-                       "DOM; logged-in behaviour UNVERIFIED.",
+            "task_mode": enabled if verified else None,
+            "verified": verified,
+            "evidence": {"before": sigs_before, "after": sigs_after,
+                         "selected_before": selected_before,
+                         "selected_after": selected_after},
         }
+        if not verified:
+            result["warning"] = (
+                "Clicked the toggle pill but the selection state did "
+                "not verifiably change to " + target + " (selected "
+                f"before={selected_before!r}, after={selected_after!r}).")
         if await page.locator(SEL_MODE_PICKER).count() > 0:
             result["mode_picker_seen"] = True
         return result
@@ -900,12 +1138,39 @@ class GeminiDriver:
             if model:
                 notes["model"] = await self.set_model(page, model)
             box = page.locator(SEL_PROMPT_INPUT).first  # UNVERIFIED
+            # Wait for the composer to be really usable, then let the
+            # app settle. Sending into a not-yet-hydrated editor is a
+            # prime suspect for Gemini answering with its canned
+            # "as an LLM I can't help with that" fallback (observed
+            # live 2026-12-08: a trivial 1+1 prompt in a fresh chat got
+            # exactly that reply, and the chat was auto-titled
+            # 「接続テストのエラー」): the user bubble showed the right
+            # text, so the text arrived — the request itself raced
+            # page initialisation.
+            await box.wait_for(state="visible", timeout=30_000)
+            await asyncio.sleep(0.8)
             await box.click()
-            await box.fill(text)  # contenteditable: fill may need type()
-            send = page.locator(SEL_SEND_BUTTON)  # UNVERIFIED
-            if await send.count() > 0:
+            # Make sure the editor actually holds the prompt before
+            # sending: type via the keyboard (registers with the
+            # rich-text editor's own input handling), verify by
+            # reading the editor back, and fall back to fill().
+            await page.keyboard.press("Control+A")
+            await page.keyboard.press("Backspace")
+            await page.keyboard.insert_text(text)
+            probe_text = text.split("\n")[0][:20]
+            actual = ""
+            try:
+                actual = (await box.inner_text()).strip()
+            except Exception:  # noqa: BLE001 - fall through to fill()
+                actual = ""
+            if probe_text and probe_text not in actual:
+                await box.fill(text)
+            send = page.locator(SEL_SEND_BUTTON)
+            try:
+                await send.first.wait_for(state="visible",
+                                          timeout=5_000)
                 await send.first.click()
-            else:
+            except Exception:  # noqa: BLE001 - no button: Enter sends
                 await page.keyboard.press("Enter")
             # After the first send in a new chat, the URL gains the id.
             for _ in range(30):
@@ -922,16 +1187,24 @@ class GeminiDriver:
     async def get_state(self, chat_id: str) -> dict:
         page = await self._page_for(chat_id)
         generating = await page.locator(SEL_STOP_BUTTON).count() > 0  # UNVERIFIED
-        responses = page.locator(SEL_RESPONSE)  # UNVERIFIED
-        latest = ""
-        n = await responses.count()
-        if n > 0:
-            latest = (await responses.nth(n - 1).inner_text()).strip()
+        # Extract via JS: top-level response containers only, in DOM
+        # order. The old locator over the SEL_RESPONSE union matched
+        # nested nodes (a model-response AND the message-content
+        # inside it), inflating response_count and risking an inner
+        # fragment as "the reply". all_replies is included so a wrong
+        # extraction is diagnosable from the tool result alone.
+        replies: list[str] = []
+        try:
+            replies = await page.evaluate(_RESPONSES_JS)
+        except Exception:  # noqa: BLE001 - report empty, not a crash
+            replies = []
+        latest = replies[-1] if replies else ""
         return {
             "chat_id": chat_id,
             "state": "generating" if generating else "finished",
             "latest_reply": latest,
-            "response_count": n,
+            "all_replies": replies,
+            "response_count": len(replies),
             "url": page.url,
         }
 

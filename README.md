@@ -49,8 +49,9 @@ MCP client ──HTTPS──▶ Altare Docker App  https://<app>.go.altare.globa
 `gemini_download_latest(chat_id)` *(stub — lists links only)*,
 `gemini_screenshot(chat_id)`, `gemini_stop(chat_id)`,
 `browser_status()`, `browser_recover()`, `browser_screenshot()`,
-`browser_page_info()`, `browser_login_start()`, `browser_login_done()`
-(15 tools).
+`browser_page_info()`, `browser_probe(selector|text, chat_id)`,
+`browser_login_start()`, `browser_login_done()`
+(16 tools).
 
 ## Environment variables
 

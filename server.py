@@ -143,6 +143,28 @@ async def browser_page_info() -> dict:
         return _err(exc)
 
 
+@mcp.tool
+async def browser_probe(selector: str = "", text: str = "",
+                        contains: bool = False, chat_id: str = "",
+                        limit: int = 20) -> dict:
+    """Generic live-DOM diagnostic for selector calibration.
+
+    Finds elements by CSS `selector`, or by visible `text` (exact
+    match, or substring when `contains` is true), on the current main
+    page — or on the page for `chat_id` when given. Returns each
+    match's tag, role, class, aria-label / aria-selected /
+    aria-pressed, text, bounding rect, visibility, and an outerHTML
+    snippet. Use this to see what an element on the live page really
+    is before trusting a selector."""
+    try:
+        return await driver.probe(
+            selector=selector or None, text=text or None,
+            contains=contains, chat_id=chat_id or None,
+            limit=limit)
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+
+
 # ---------------------------------------------------------------------------
 # Chats
 # ---------------------------------------------------------------------------
@@ -184,8 +206,10 @@ async def gemini_send_prompt(chat_id: str, text: str,
     """Send a prompt to a chat.
 
     chat_id: an existing Gemini chat id, or "new" for a fresh chat.
-    task_mode: ask the driver to enable Gemini Task mode first
-               (UNVERIFIED selector — see gemini_driver.py).
+    task_mode: ask the driver to enable Gemini Task mode first. The
+               driver verifies the toggle's selection state before
+               and after clicking and reports task_mode=None (with
+               evidence) when the switch cannot be verified.
     model: model label to select in the picker (default "Neon";
            pass "" to leave the current selection unchanged).
     Returns the resolved chat_id and state ("generating" right after send).
