@@ -193,11 +193,16 @@ class GeminiDriver:
     # here, so it is not used at all anymore.
     VNC_DISPLAY = ":100"
     VNC_PORT = 5901
-    # Display geometry for the handover. 1280x844 matches the iPad
-    # landscape aspect (~1.52) the user views noVNC on, so the remote
-    # desktop letterboxes far less than 1280x900 did.
-    VNC_WIDTH = 1280
-    VNC_HEIGHT = 844
+    # Display geometry for the handover. 854x563 keeps the iPad
+    # landscape aspect (~1.52) the user views noVNC on, but with far
+    # fewer desktop pixels: stretched over the same tablet screen,
+    # every UI element is proportionally bigger than it was at
+    # 1280x844, and at ~854 CSS px wide Gemini switches to its
+    # compact layout, where the prompt spans most of the width. This
+    # replaced a --force-device-scale-factor attempt that pixel
+    # measurement proved did not change the rendered layout at all.
+    VNC_WIDTH = 854
+    VNC_HEIGHT = 563
     # Page viewport of the normal headless browser. Deliberately NOT
     # derived from the VNC geometry: headless launches are unchanged
     # by the handover sizing below.
@@ -211,16 +216,6 @@ class GeminiDriver:
     def __init__(self, profile_dir: str, headless: bool = True) -> None:
         self.profile_dir = profile_dir
         self.headless = headless  # base mode (env HEADLESS)
-        # Device scale factor for the HEADED (login handover) launch
-        # only: the VNC view is a full desktop browser squeezed onto a
-        # tablet screen, so at DSF 1.0 every UI element is too small
-        # to use comfortably. At 1.25 the page's CSS viewport on the
-        # 1280x844 display is 1024x675 — close to the layout Gemini
-        # itself uses natively on the user's iPad (CSS viewport
-        # ~1133 px wide, comfortably large UI).
-        # Tunable via env LOGIN_DSF without a rebuild; headless
-        # launches never get the flag.
-        self._login_dsf = os.environ.get("LOGIN_DSF", "1.25")
         self._pw: Playwright | None = None
         self._ctx: BrowserContext | None = None
         self._chats: dict[str, ChatSession] = {}
@@ -272,10 +267,6 @@ class GeminiDriver:
                 f"--window-size={self.VNC_WIDTH},{self.VNC_HEIGHT}",
                 "--window-position=0,0",
                 "--start-maximized",
-                # Bigger UI in the VNC view (see __init__): the user
-                # drives this window on a tablet, where a 100%-zoom
-                # desktop browser is too small to read or tap.
-                f"--force-device-scale-factor={self._login_dsf}",
             ]
             viewport = {"width": self.VNC_WIDTH,
                         "height": self.VNC_HEIGHT}
@@ -531,12 +522,11 @@ class GeminiDriver:
         correction was applied. Never raises.
 
         Units: window.outerWidth/outerHeight and screen.width/height
-        are both in DIPs (CSS pixels). Under the login DSF they are
-        the physical size divided by the factor (1024x675 at 1.25), so
-        "exceeds the display" compares outer against screen — NOT
-        against the physical VNC_WIDTH/VNC_HEIGHT constants. The CDP
-        correction, however, takes window bounds in PHYSICAL display
-        pixels, so it still uses those constants verbatim.
+        are both in DIPs (CSS pixels), so "exceeds the display"
+        compares outer against screen — NOT against the
+        VNC_WIDTH/VNC_HEIGHT constants. The CDP correction, however,
+        takes window bounds in PHYSICAL display pixels, so it still
+        uses those constants verbatim.
         """
         size = await self._measure_window_size(page)
         corrected = False
@@ -590,10 +580,6 @@ class GeminiDriver:
                 await self.close()
                 await self._stop_vnc_stack()
                 raise
-            try:
-                dsf: float | str = float(self._login_dsf)
-            except ValueError:
-                dsf = self._login_dsf
             return {
                 "status": "login_mode",
                 "vnc_ready": True,
@@ -601,7 +587,6 @@ class GeminiDriver:
                 "vnc_port": self.VNC_PORT,
                 "vnc_log": self.VNC_LOG_PATH,
                 "vnc_path": "/vnc/",
-                "dsf": dsf,
                 "window_size": window_size,
                 "url": page.url,
                 "note": "Headed Chromium is open on the Gemini app. "
