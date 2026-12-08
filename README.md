@@ -44,6 +44,7 @@ MCP client ──HTTPS──▶ Altare Docker App  https://<app>.go.altare.globa
 | `gemini_driver.py` | Playwright automation of gemini.google.com; all selectors centralised at the top, with calibration status noted per selector; Xvnc (TigerVNC) login-mode management |
 | `jobs_ledger.py` | On-disk jobs ledger (`/data/jobs.json`): per-account send/state history with atomic-ish writes and corruption tolerance |
 | `approvals_log.py` | On-disk approvals log (`/data/approvals.json`): every auto-approved dialog (account, chat, button, dialog text, matched action words, time), same write/corruption rules as the jobs ledger |
+| `disk_tools.py` | Data-folder disk tooling: read-only usage attribution (per top-level entry, per profile) and the whitelist-only Chrome cache cleanup behind `server_disk_usage` / `server_cleanup_caches` |
 | `Dockerfile` | Playwright Python base image + TigerVNC Xvnc; copies the vendored noVNC client from `novnc/` |
 | `research.md` | Altare / FastMCP / ChatGPT-connector research with sources |
 
@@ -68,8 +69,9 @@ Every tool below takes an optional `account` label (default
 `gemini_get_models(account)`, `gemini_get_limits(account)`,
 `gemini_batch_send(items)`, `gemini_wait_any(targets, timeout_seconds)`,
 `gemini_batch_get_state(targets)`, `gemini_get_agents(account, chat_id)`,
-`gemini_get_approvals(account?, chat_id?)`
-(28 tools).
+`gemini_get_approvals(account?, chat_id?)`,
+`server_disk_usage()`, `server_cleanup_caches()`
+(30 tools).
 
 `browser_status()` keeps its historical shape — the top-level fields
 describe the **default** account — and adds an `accounts` map with a
@@ -174,6 +176,41 @@ control, saves the file into `UPLOAD_DIR`, and returns it inline
 as base64 up to **5 MiB**; larger files return metadata + the
 saved path with `content_base64: null`.
 
+### Disk usage & cache cleanup
+
+The data folder is capped at 15 GiB and read **14.26 GiB used**
+on 2026-12-08 — almost all of it Chrome profile caches across
+the accounts (the profiles themselves, uploads and the JSON
+ledgers are small). Two tools manage it, both pure disk
+operations that never launch a browser:
+
+- `server_disk_usage()` — the see-it report: filesystem totals
+  for the data folder, bytes per top-level entry, and per
+  account profile a top-10 breakdown by subdir name, so what
+  eats the disk is visible before anything is deleted.
+- `server_cleanup_caches()` — the reclaim-it counterpart: for
+  every profile whose browser is **down**, it deletes ONLY a
+  fixed whitelist of cache locations (`Cache`, `Code Cache`,
+  `GPUCache`, `ShaderCache`, `GrShaderCache`, `DawnCache`,
+  `blob_storage`, `Service Worker/CacheStorage`,
+  `Crashpad/reports`, stale `BrowserMetrics*.tmp` — at the
+  profile root and under `Default/`) and returns the freed
+  bytes per profile. Login state is never on the list
+  (`Cookies`, `Login Data`, `Local Storage`, `IndexedDB`,
+  `Preferences`, …), so cleanup logs nobody out. Profiles
+  whose browser is running are skipped and reported — files
+  are never pulled from under a live Chrome — and every
+  target is resolved and refused if it would escape its
+  profile dir (e.g. a cache name symlinked outside).
+
+Prevention: every Chrome launch (headless and headed alike)
+now passes `--disk-cache-size=67108864` and
+`--media-cache-size=67108864`, capping each profile's disk and
+media caches at 64 MiB so the growth that filled the disk
+cannot recur at the same rate. The data dir the tools resolve
+is `DATA_DIR` when set, else the common parent of
+`PROFILE_DIR` / `ACCOUNTS_DIR` (`/data`).
+
 ### Models, limits, batch, agents
 
 `gemini_get_models(account)` opens the model picker and returns
@@ -209,6 +246,7 @@ the `raw_texts` of a live running Task chat.
 | `UPLOAD_DIR` | no | `/data/files` | Only files under here can be attached via `gemini_upload_file`; content uploads are written here and downloads land here too. |
 | `JOBS_FILE` | no | `/data/jobs.json` | Jobs ledger path (send/state history per account+chat). **Must be inside the data folder** to survive redeploys. |
 | `APPROVALS_FILE` | no | `/data/approvals.json` | Approvals log path — every auto-approved dialog is recorded here (see `gemini_get_approvals`). **Must be inside the data folder** to survive redeploys. |
+| `DATA_DIR` | no | (parent of `PROFILE_DIR`) | The data folder the disk tools (`server_disk_usage` / `server_cleanup_caches`) report on. Defaults to the common parent of `PROFILE_DIR` / `ACCOUNTS_DIR`, i.e. `/data`; set it only for non-standard layouts. |
 | `AUTO_APPROVE` | no | `1` | `1` = the driver clicks Gemini in-app approval prompts itself (strict scope — never auth pages, credential inputs, payment/consent/destructive dialogs; those surface as `pending_dialog`). `0` disables clicking; detection and `pending_dialog` reporting still work. |
 | `MAX_BROWSERS` | no | `2` | Cap on simultaneously running account browsers. Before a launch that would exceed the cap, the least-recently-used **idle** browsers are closed (a browser in login mode or with a generating chat is never closed; if all are busy the launch proceeds with a `browser_cap_warning`). Profiles on disk are unlimited — only *running* browsers are capped. Tool results report closures as `closed_idle_browsers`. |
 | `PORT` | no | `8000` | Listen port (Altare injects its own for Docker Apps). |
@@ -381,10 +419,15 @@ the URL.
   account's memory grows.
 - Redeploying the Docker image wipes everything outside `/data`.
   Altare sandbox/app restarts keep `/data` (the data folder).
+- The data folder is 15 GiB and fills mostly with Chrome
+  profile caches: watch it with `server_disk_usage()`, reclaim
+  with `server_cleanup_caches()`; per-profile caches are now
+  capped at 64 MiB per launch (see "Disk usage & cache
+  cleanup").
 - Screenshots return base64 JSON, not MCP image content blocks (portable
   skeleton choice; can be upgraded).
 
 ## Local syntax check
 
-`python3 -m py_compile server.py gemini_driver.py` — no server/browser is
+`python3 -m py_compile server.py gemini_driver.py disk_tools.py` — no server/browser is
 started by design in this repo's checks.
