@@ -109,9 +109,11 @@ from disk_tools import (
     build_usage_report,
     cleanup_profiles,
     disk_usage_fraction,
+    read_cgroup_resources,
     resolve_data_dir,
 )
 from jobs_ledger import JobsLedger
+from session_activity import McpSessionActivity
 from supervision import (
     DeltaTracker,
     agent_summary,
@@ -246,14 +248,27 @@ async def _watcher_state_pass(label: str, chat_id: str) -> dict:
     return result
 
 
+# MCP client-session activity, fed by QueryTokenAuthMiddleware
+# (the only layer that sees every /mcp request/response): the
+# watcher runs the orphan-Chrome sweep when the LAST active
+# session ends. FastMCP exposes no per-session close callback,
+# so this is activity-based — see session_activity.py.
+session_activity = McpSessionActivity()
+
+
 # Resident chat watcher (watcher.py): polls chats seen generating
 # until they finish — mechanically, in-server, independent of any
 # client polling. Started/stopped by the app lifespan above;
 # WATCHER=0 disables it. Observations flow in via _notify_watcher.
+# The zombie sweep hooks: periodic, plus on last-session-end —
+# orphan processes only; running browsers (and the chats being
+# watched) are never touched, so watching survives disconnects.
 watcher = ChatWatcher(WatchStore(WATCH_FILE),
                       driver_for=registry.get,
                       state_pass=_watcher_state_pass,
-                      enabled=WATCHER_ENABLED)
+                      enabled=WATCHER_ENABLED,
+                      sweep_hook=registry.sweep_orphan_chromes,
+                      session_check=session_activity.dropped_to_zero)
 
 
 def _err(exc: Exception) -> dict:
@@ -268,9 +283,12 @@ def _err(exc: Exception) -> dict:
 def _with_launch_report(label: str, result):
     """Merge the account driver's pending launch report into a
     tool result: when this call's browser launch made the
-    MAX_BROWSERS cap close idle browsers of other accounts (or
-    proceeded despite a full house of busy browsers), the result
-    says so via "closed_idle_browsers" / "browser_cap_warning".
+    MAX_BROWSERS cap close idle browsers of other accounts, the
+    result says so via "closed_idle_browsers"; when the launch
+    only succeeded after a thread-exhaustion retry, via
+    "launch_retried": true. (The old "browser_cap_warning" key is
+    still passed through for shape compatibility, but the STRICT
+    cap refuses instead of warning, so it no longer occurs.)
     A no-op when the launch closed nothing. Never fails the tool:
     reporting is best-effort."""
     if not isinstance(result, dict):
@@ -287,6 +305,8 @@ def _with_launch_report(label: str, result):
             report["closed_idle_browsers"]
     if report.get("browser_cap_warning"):
         merged["browser_cap_warning"] = report["browser_cap_warning"]
+    if report.get("launch_retried"):
+        merged["launch_retried"] = True
     return merged
 
 
@@ -535,7 +555,8 @@ async def browser_status() -> dict:
                 accounts[label] = result
             else:
                 accounts[label] = await registry.snapshot(label)
-        return {**result, "accounts": accounts}
+        return {**result, "accounts": accounts,
+                "zombies_swept_total": registry.zombies_swept_total}
     except Exception as exc:  # noqa: BLE001 - surface, don't crash the tool
         return _err(exc)
 
@@ -1211,7 +1232,10 @@ async def gemini_health(account: str = "default") -> dict:
     class: the data filesystem at >= 95% used (disk_full /
     disk_used_fraction report the measurement; it overrides only
     the soft ok/unknown classes — an account-level failure stays
-    the headline). NEVER launches a browser — a down browser is
+    the headline). "resources" carries the container's cgroup
+    PID/memory readings (disk_tools.read_cgroup_resources) so a
+    launch failure can be attributed to the PID budget vs memory
+    from data. NEVER launches a browser — a down browser is
     reported as browser_down."""
     try:
         label = sanitize_account_label(account)
@@ -1227,6 +1251,7 @@ async def gemini_health(account: str = "default") -> dict:
                "disk_used_fraction": (round(fraction, 4)
                                       if fraction is not None
                                       else None),
+               "resources": read_cgroup_resources(),
                "error_kind": error_kind}
         if error_kind == "disk_full" \
                 and result.get("health") != "disk_full":
@@ -2126,10 +2151,19 @@ class QueryTokenAuthMiddleware:
     relay does its own ?token= gate. (The /vnc HTTP routes also pass
     through here, but they already accept ?token= themselves, so
     their behaviour is unchanged.)
+
+    It also feeds the MCP session-activity tracker (when one is
+    given): /mcp request `mcp-session-id` headers touch the
+    session (a DELETE ends it), and the initialize response's
+    session header registers the new session. FastMCP exposes no
+    per-session close callback to the app, so this observation at
+    the server's own edge is what the watcher's session-end
+    zombie sweep keys on (see session_activity.py).
     """
 
-    def __init__(self, app):
+    def __init__(self, app, session_activity=None):
         self.app = app
+        self._sessions = session_activity
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
@@ -2147,7 +2181,35 @@ class QueryTokenAuthMiddleware:
                         (b"authorization",
                          f"Bearer {TOKEN}".encode("latin-1")),
                     ]
+            if self._sessions is not None \
+                    and scope.get("path") == "/mcp":
+                send = self._track_session(scope, send)
         await self.app(scope, receive, send)
+
+    def _track_session(self, scope, send):
+        """Observe one /mcp request/response for the session
+        tracker; returns the (possibly wrapped) send callable."""
+        tracker = self._sessions
+        request_sid = None
+        for name, value in scope.get("headers", []):
+            if name.lower() == b"mcp-session-id":
+                request_sid = value.decode("latin-1")
+                break
+        if request_sid:
+            if scope.get("method") == "DELETE":
+                tracker.end(request_sid)
+            else:
+                tracker.touch(request_sid)
+
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                for name, value in message.get("headers", []):
+                    if name.lower() == b"mcp-session-id":
+                        tracker.touch(value.decode("latin-1"))
+                        break
+            await send(message)
+
+        return send_wrapper
 
 
 def build_app():
@@ -2162,7 +2224,8 @@ def build_app():
     # ever leaves a client asking for plain /websockify.
     app.router.routes.append(
         WebSocketRoute("/websockify", vnc_websockify))
-    return QueryTokenAuthMiddleware(app)
+    return QueryTokenAuthMiddleware(app,
+                                     session_activity=session_activity)
 
 
 if __name__ == "__main__":

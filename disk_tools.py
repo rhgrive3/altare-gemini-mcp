@@ -18,6 +18,9 @@ their caches, so this module provides:
     down. Login state (Cookies, Login Data, Local Storage,
     IndexedDB, Preferences, ...) is never on the list, so a
     cleanup cannot log anyone out.
+  - read_cgroup_resources() — the container's cgroup PID/memory
+    readings behind gemini_health's "resources" object (is a
+    launch failure a PID-budget problem or a memory problem?).
 
 Everything here is pure filesystem work — no browser is launched
 and no Playwright import is needed — so the functions are unit
@@ -122,6 +125,87 @@ def disk_usage_fraction(path: str) -> float | None:
     if usage.total <= 0:
         return None
     return usage.used / usage.total
+
+
+# ---------------------------------------------------------------------------
+# cgroup resource readings (gemini_health.resources)
+#
+# The container's own PID and memory budgets, read from cgroupfs.
+# These answer the question live supervision kept asking during
+# the pthread_create launch failures: is the launch dying on the
+# PID budget (zombie Chrome processes pile up against
+# pids.max) or on memory? Read-only; every missing/unreadable
+# file reads as None — the reader never guesses.
+# ---------------------------------------------------------------------------
+
+# (result key, v2 path, v1 path) for each reading. v2 is the
+# unified hierarchy; the v1 fallbacks are the per-controller
+# mounts, used only when the v2 file is absent.
+_CGROUP_FILES = (
+    ("pids_current",
+     "/sys/fs/cgroup/pids.current",
+     "/sys/fs/cgroup/pids/pids.current"),
+    ("pids_max",
+     "/sys/fs/cgroup/pids.max",
+     "/sys/fs/cgroup/pids/pids.max"),
+    ("memory_current_bytes",
+     "/sys/fs/cgroup/memory.current",
+     "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+    ("memory_max_bytes",
+     "/sys/fs/cgroup/memory.max",
+     "/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+)
+
+
+def _read_text_default(path: str) -> str | None:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def _parse_cgroup_value(raw: str | None):
+    """One cgroup file's content -> int, the string "max", or
+    None. cgroupfs writes plain integers for current/limit
+    values and the literal "max" for an unlimited v2 limit;
+    "max" is reported AS the string (an unlimited budget is a
+    different fact from an unreadable file, which is None).
+    Anything unparsable is None — honest over clever."""
+    if raw is None:
+        return None
+    text = raw.strip()
+    if text == "max":
+        return "max"
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
+def read_cgroup_resources(read_text=None) -> dict:
+    """The container's cgroup PID/memory readings:
+    {pids_current, pids_max, memory_current_bytes,
+    memory_max_bytes, pids_used_pct}. Each value is an int, the
+    string "max" (unlimited limit), or None (file absent or
+    unreadable). pids_used_pct is derived only when both PID
+    values are ints (rounded to 0.1). `read_text(path) -> str |
+    None` is injectable for tests; the default reads the real
+    cgroupfs, v2 paths first with v1 fallbacks."""
+    read = read_text or _read_text_default
+    out: dict = {}
+    for key, v2_path, v1_path in _CGROUP_FILES:
+        raw = read(v2_path)
+        if raw is None:
+            raw = read(v1_path)
+        out[key] = _parse_cgroup_value(raw)
+    current, maximum = out["pids_current"], out["pids_max"]
+    if isinstance(current, int) and isinstance(maximum, int) \
+            and maximum > 0:
+        out["pids_used_pct"] = round(100.0 * current / maximum, 1)
+    else:
+        out["pids_used_pct"] = None
+    return out
 
 
 def build_usage_report(data_dir: str,
