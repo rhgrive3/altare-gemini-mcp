@@ -978,6 +978,27 @@ async def gemini_batch_get_state(targets: list) -> dict:
     return {"count": len(results), "results": results}
 
 
+@mcp.tool
+async def gemini_get_agents(account: str = "default",
+                            chat_id: str = "") -> dict:
+    """What the Task-mode UI itself shows about its internal
+    agents/steps for one chat: {agents: [{label, status, text,
+    source}], raw_texts, note}. Status is read from the UI's own
+    words (running / done / stopped / error / unknown). This is
+    UI-visible information only — when the page exposes nothing
+    agent-like, agents is empty and the note says so; counts are
+    never invented. The scrape patterns are first-cut (see
+    AGENT_CONTAINER_SELECTORS in gemini_driver.py) and the
+    returned raw_texts are the calibration data for tightening
+    them against a live running Task chat."""
+    try:
+        label = sanitize_account_label(account)
+        result = await registry.get(label).get_agents(chat_id)
+        return {"account": label, "chat_id": chat_id, **result}
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+
+
 # ---------------------------------------------------------------------------
 # noVNC login-handover HTTP layer (same port as the MCP endpoint)
 #

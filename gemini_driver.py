@@ -137,6 +137,20 @@ USAGE_LIMIT_MARKERS = (
     "利用上限に達し",
     "使用上限に達し",
 )
+# Task-mode agent/step monitoring (get_agents). The Task UI shows
+# its internal work as step entries, but their exact DOM has NOT
+# been calibrated against a live running Task chat yet, so the
+# scraper is deliberately pattern-based and conservative:
+# candidates come from these container selectors plus a
+# status-keyword text pass (_AGENTS_JS), every candidate's raw
+# text is returned with the result, and nothing is inferred beyond
+# what the UI text says. Adjust THESE patterns when live output
+# shows the real markup.
+AGENT_CONTAINER_SELECTORS = (
+    '[class*="task-step"], [class*="agent-step"], '
+    '[class*="step-item"], [class*="progress-step"], '
+    '[data-test-id*="task-step"], [data-test-id*="agent"]'
+)
 # Task-mode toggle. CALIBRATED (logged-out DOM, 2026-12-08): the Gemini
 # landing page renders separate buttons whose exact visible text is
 # "Chat" and "Task" (the Chat/Task toggle), plus a mode picker button
@@ -349,6 +363,57 @@ _RESPONSES_JS = """() => {
     n => !nodes.some(m => m !== n && m.contains(n)));
   return nodes.filter(isVisible)
               .map(n => ((n.innerText || '') + '').trim());
+}"""
+
+
+# JS used by get_agents(): candidate agent/step entries from the
+# Task-mode UI. Two passes (see AGENT_CONTAINER_SELECTORS):
+# structural candidates from the container selectors, and a
+# text-pattern pass over visible elements whose short text carries
+# a status keyword. Both passes keep only leaf-most elements (a
+# container holding all steps is not itself a step). Returns raw
+# candidate texts — status mapping happens in Python
+# (_agent_status_from_text) so it is unit-testable.
+_AGENTS_JS = """(containerSelector) => {
+  const isVisible = (el) => {
+    const r = el.getBoundingClientRect();
+    if (!r || r.width === 0 || r.height === 0) return false;
+    const s = window.getComputedStyle(el);
+    return s.display !== 'none' && s.visibility !== 'hidden';
+  };
+  const leafMost = (nodes) => nodes.filter(
+    n => !nodes.some(m => m !== n && n.contains(m)));
+  const pack = (el, source) => ({
+    text: ((el.innerText || '') + '').trim().slice(0, 400),
+    tag: el.tagName.toLowerCase(),
+    class: (el.getAttribute('class') || '').slice(0, 120),
+    source,
+  });
+  const found = [];
+  let structural = [];
+  try {
+    structural = Array.from(
+      document.querySelectorAll(containerSelector));
+  } catch (e) { structural = []; }
+  for (const el of leafMost(structural.filter(isVisible)))
+    found.push(pack(el, 'container'));
+  const KEYWORDS = ['実行中', '処理中', '進行中', '生成中', '検索中',
+                    '完了', '停止', '中止', 'エラー', '失敗',
+                    'Working', 'Running', 'Done', 'Stopped',
+                    'Error', 'Failed', 'Thinking', 'Searching'];
+  let textual = [];
+  for (const el of document.querySelectorAll('body *')) {
+    if (!isVisible(el)) continue;
+    const t = ((el.innerText || '') + '').trim();
+    if (!t || t.length > 200) continue;
+    if (KEYWORDS.some(k => t.includes(k))) textual.push(el);
+  }
+  for (const el of leafMost(textual)) {
+    const p = pack(el, 'text');
+    if (p.text && !found.some(f => f.text === p.text))
+      found.push(p);
+  }
+  return found.slice(0, 60);
 }"""
 
 
@@ -1426,6 +1491,87 @@ class GeminiDriver:
         return {**info,
                 "logged_in": await self._detect_login(page),
                 "source": "app page + model picker menu visible text"}
+
+    # -- Task-mode agent monitoring -----------------------------------------
+
+    @staticmethod
+    def _agent_status_from_text(text: str) -> str:
+        """Map one UI entry's text to a status: running / done /
+        stopped / error / unknown — from the words the UI itself
+        uses (EN + JP). Precedence: error > stopped > running >
+        done, because a summary line can mention several states
+        ("…に失敗しました" inside an otherwise completed task).
+        Pure — fixture-tested."""
+        lowered = (text or "").lower()
+        if any(k in lowered for k in
+               ("エラー", "失敗", "error", "failed", "failure")):
+            return "error"
+        if any(k in lowered for k in
+               ("停止", "中止", "stopped", "cancelled",
+                "canceled", "キャンセル")):
+            return "stopped"
+        if any(k in lowered for k in
+               ("実行中", "処理中", "進行中", "生成中", "検索中",
+                "考え中", "running", "working", "in progress",
+                "thinking", "searching", "generating")):
+            return "running"
+        if any(k in lowered for k in
+               ("完了", "done", "completed", "finished",
+                "complete", "成功")):
+            return "done"
+        return "unknown"
+
+    @classmethod
+    def _agent_entries_from_candidates(cls,
+                                       candidates: list) -> list[dict]:
+        """Turn _AGENTS_JS candidates into agent entries:
+        {label (the text's first <=120 chars), status, text (<=300),
+        source}. Empty/duplicate texts are dropped; order is DOM
+        order. Pure — fixture-tested."""
+        entries: list[dict] = []
+        seen: set[str] = set()
+        for cand in candidates or []:
+            text = " ".join(str(cand.get("text") or "").split())
+            if not text or text in seen:
+                continue
+            seen.add(text)
+            entries.append({
+                "label": text[:120],
+                "status": cls._agent_status_from_text(text),
+                "text": text[:300],
+                "source": cand.get("source"),
+            })
+        return entries
+
+    async def get_agents(self, chat_id: str) -> dict:
+        """What the Task-mode UI itself shows about its internal
+        agents/steps for this chat: the visible step entries with
+        their label and displayed status, plus the raw candidate
+        texts the entries were derived from. UI-visible information
+        ONLY: when the page exposes nothing agent-like, returns
+        {agents: [], raw_texts: [...], note} — agent counts are
+        never invented. Patterns (AGENT_CONTAINER_SELECTORS +
+        status keywords) are first-cut and recalibratable from the
+        raw_texts this returns on a live running Task chat."""
+        page = await self._page_for(chat_id)
+        try:
+            candidates = await page.evaluate(
+                _AGENTS_JS, AGENT_CONTAINER_SELECTORS)
+        except Exception as exc:  # noqa: BLE001 - reported honestly
+            return {"agents": [], "raw_texts": [],
+                    "note": f"agent scrape failed: {exc!r}"}
+        agents = self._agent_entries_from_candidates(candidates)
+        raw = [str(c.get("text") or "")[:300]
+               for c in candidates if c.get("text")]
+        note = None
+        if not agents:
+            note = ("no agent/step-like entries are visible in "
+                    "this chat's UI (the chat may not be a Task "
+                    "chat, or the AGENT_CONTAINER_SELECTORS / "
+                    "status-keyword patterns need calibration "
+                    "against a live running Task chat)")
+        return {"agents": agents, "raw_texts": raw[:50],
+                "note": note}
 
     # -- helpers -----------------------------------------------------------
 
