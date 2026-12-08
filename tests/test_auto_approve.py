@@ -419,7 +419,7 @@ async def plumbing_checks():
     page = FakePage([facts([APPROVE_CARD]), facts([])])
     driver = make_driver(page, log)
     state = await driver.get_state("abc123def456")
-    check("state still reported", state["state"], "finished")
+    check("approval is nonterminal", state["state"], "generating")
     check("one click landed", page.clicks,
           ['[data-gemini-approve-btn="0:0"]'])
     check("auto_approved reported", len(state["auto_approved"]), 1)

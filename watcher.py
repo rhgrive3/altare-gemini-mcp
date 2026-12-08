@@ -127,6 +127,8 @@ def _launch_skip_reason(exc: BaseException | None = None,
         return "capacity"
     if kind == "browser_crash":
         return "launch_failure"
+    if kind == "chat_unverified":
+        return "chat_unverified"
     return None
 
 

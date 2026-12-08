@@ -89,7 +89,7 @@ class FakePage:
     """Just the page surface the driver touches on the paths
     under test: on/is_closed/locator/evaluate/goto/url."""
 
-    def __init__(self, url="https://gemini.google.com/app/chat1"):
+    def __init__(self, url="https://gemini.google.com/app/abc123def456"):
         self.url = url
         self.handlers: dict[str, list] = {}
         self._closed = False
@@ -153,14 +153,14 @@ class FakePw:
 
 def make_driver(tmp, label="acc"):
     """A real GeminiDriver with a fake running browser and one
-    registered chat (chat1) on a healthy fake page."""
+    registered chat (abc123def456) on a healthy fake page."""
     drv = GeminiDriver(profile_dir=os.path.join(tmp, label))
     drv.account_label = label
     page = FakePage()
     ctx = FakeContext([page])
     drv._ctx = ctx
     drv._pw = FakePw()
-    drv._chats["chat1"] = ChatSession(chat_id="chat1", page=page)
+    drv._chats["abc123def456"] = ChatSession(chat_id="abc123def456", page=page)
     return drv, ctx, page
 
 
@@ -235,7 +235,7 @@ async def operation_crash_checks(tmp):
     pw = drv._pw
     page.count_error = PAGE_CRASHED
     try:
-        await drv.get_state("chat1")
+        await drv.get_state("abc123def456")
     except RuntimeError as exc:
         check("hitting call still fails", exc is PAGE_CRASHED, True)
     else:
@@ -256,7 +256,7 @@ async def operation_crash_checks(tmp):
     # The NEXT call relaunches exactly once (sweep first) and works.
     events: list[str] = []
     counter = stub_relaunch(drv, events)
-    state = await drv.get_state("chat1")
+    state = await drv.get_state("abc123def456")
     check("relaunch happened once", counter["n"], 1)
     check("sweep ran before relaunch", events, ["sweep", "launch"])
     check("relaunched state ok", state["state"], "finished")
@@ -265,7 +265,7 @@ async def operation_crash_checks(tmp):
     check("last_crash kept as history",
           drv._last_crash["reason"], "RuntimeError")
     # A further call launches nothing more.
-    await drv.get_state("chat1")
+    await drv.get_state("abc123def456")
     check("no extra relaunch", counter["n"], 1)
 
 
@@ -273,14 +273,14 @@ async def non_crash_error_checks(tmp):
     drv, ctx, page = make_driver(tmp, "plain")
     page.count_error = RuntimeError("some unrelated failure")
     try:
-        await drv.get_state("chat1")
+        await drv.get_state("abc123def456")
     except RuntimeError:
         pass
     else:
         raise AssertionError("get_state should have raised")
     check("non-crash: driver still up", drv.is_running, True)
     check("non-crash: chats kept", sorted(drv._chats.keys()),
-          ["chat1"])
+          ["abc123def456"])
     check("non-crash: nothing recorded", drv._last_crash, None)
     check("non-crash: context untouched", ctx.close_calls, 0)
 
@@ -295,7 +295,7 @@ async def send_not_reexecuted_checks(tmp):
 
     drv._page_for = dying_page_for
     try:
-        await drv.send_prompt("chat1", "hello")
+        await drv.send_prompt("abc123def456", "hello")
     except TargetClosedError:
         pass
     else:
@@ -403,7 +403,7 @@ async def login_mode_checks(tmp):
     check("login-mode: no teardown", torn, False)
     check("login-mode: browser kept", drv.is_running, True)
     check("login-mode: chats kept", sorted(drv._chats.keys()),
-          ["chat1"])
+          ["abc123def456"])
     check("login-mode: crash recorded",
           drv._last_crash["reason"], "RuntimeError")
     check("login-mode: context untouched", ctx.close_calls, 0)
@@ -424,16 +424,16 @@ async def cross_account_checks(tmp):
         page = FakePage()
         drv._ctx = FakeContext([page])
         drv._pw = FakePw()
-        drv._chats["chat1"] = ChatSession(chat_id="chat1", page=page)
-    a._chats["chat1"].page.count_error = PAGE_CRASHED
+        drv._chats["abc123def456"] = ChatSession(chat_id="abc123def456", page=page)
+    a._chats["abc123def456"].page.count_error = PAGE_CRASHED
     try:
-        await a.get_state("chat1")
+        await a.get_state("abc123def456")
     except RuntimeError:
         pass
     check("A down after its crash", a.is_running, False)
     check("B untouched: still up", b.is_running, True)
     check("B untouched: chats kept", sorted(b._chats.keys()),
-          ["chat1"])
+          ["abc123def456"])
     check("B untouched: no crash record", b._last_crash, None)
     snap_b = await reg.snapshot("acc-b")
     check("B snapshot up", snap_b["browser"], "up")
@@ -457,12 +457,12 @@ async def watcher_checks(tmp):
                           drv.get_state(cid),
                           enabled=True, interval=20.0, stagger=0.0,
                           max_failures=3)
-    watcher.add("watch", "chat1")
-    outcome = await watcher.poll_entry("watch", "chat1")
+    watcher.add("watch", "abc123def456")
+    outcome = await watcher.poll_entry("watch", "abc123def456")
     check("crash poll is a skip", outcome, "skipped_launch_failure")
     check("crash poll: still watched",
-          ("watch", "chat1") in watcher, True)
-    entry = watcher._entries[("watch", "chat1")]
+          ("watch", "abc123def456") in watcher, True)
+    entry = watcher._entries[("watch", "abc123def456")]
     check("crash poll: no failure counted", entry["failures"], 0)
     check("crash poll invalidated driver", drv.is_running, False)
 
@@ -497,13 +497,13 @@ async def watcher_checks(tmp):
         drv._ctx.new_page = new_page
 
     drv._launch_once = launch_gen
-    outcome = await watcher.poll_entry("watch", "chat1")
+    outcome = await watcher.poll_entry("watch", "abc123def456")
     check("next tick relaunched once", counter["n"], 1)
     check("next tick generating", outcome, "generating")
     check("next tick: still watched",
-          ("watch", "chat1") in watcher, True)
+          ("watch", "abc123def456") in watcher, True)
     check("next tick: failures still 0",
-          watcher._entries[("watch", "chat1")]["failures"], 0)
+          watcher._entries[("watch", "abc123def456")]["failures"], 0)
 
 
 def main():
