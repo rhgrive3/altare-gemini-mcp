@@ -53,6 +53,7 @@ ERROR_KINDS = (
     "browser_down",
     "browser_crash",
     "browser_capacity_reached",
+    "chat_unverified",
     "disk_full",
     "network",
     "model_unverified",
@@ -94,6 +95,7 @@ _EXCEPTION_NAME_KINDS = {
     "LoginRequired": "login_required",
     "ModelUnverified": "model_unverified",
     "BrowserCapacityReached": "browser_capacity_reached",
+    "ChatUnverified": "chat_unverified",
 }
 
 # Message markers, checked in order, for exceptions whose type
