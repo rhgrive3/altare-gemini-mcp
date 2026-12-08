@@ -7,8 +7,10 @@ generic) can drive Gemini — including Task mode and the "Neon" model — from
 chat.
 
 Status: **skeleton**. The MCP plumbing and driver structure are in place;
-all Gemini DOM selectors are marked `UNVERIFIED` in `gemini_driver.py` and
-must be confirmed against the live page before anything is relied on.
+most Gemini DOM selectors are marked `UNVERIFIED` in `gemini_driver.py` and
+must be confirmed against the live page before anything is relied on. One
+exception: the model picker's selection label (`picker-primary-text`) was
+calibrated against the live signed-in UI on 2026-12-08 (see below).
 Research notes (Altare facts, limits, sources): see `research.md`.
 
 ## Architecture
@@ -271,9 +273,10 @@ they cannot regrow now).
 
 ### Models, limits, batch, agents
 
-`gemini_get_models(account)` opens the model picker and returns
-the visible labels, which one is selected, and whether the Task
-toggle is present/selected on the new-chat view.
+`gemini_get_models(account)` returns the model picker's visible
+labels (from the opened menu), which one is selected (read from
+the closed picker's `picker-primary-text` label), and whether
+the Task toggle is present/selected on the new-chat view.
 `gemini_get_limits(account)` returns the usage-limit / reset-time
 lines the UI itself displays (fields are `null` when the UI shows
 nothing — numbers are never invented).
@@ -339,10 +342,17 @@ from its Task-mode agents:
 - **Strict model verification** — `gemini_send_prompt` accepts
   `strict_model: true`: with a model requested, the send only
   proceeds when the picker positively verifies that model as
-  selected (open menu → switch if needed → re-read); any failure
-  aborts WITHOUT sending, with `error_kind: "model_unverified"`.
+  selected (picker label → switch via the menu if needed →
+  re-read); any failure aborts WITHOUT sending, with
+  `error_kind: "model_unverified"`.
   `gemini_get_model(account, chat_id?)` reads the picker without
-  sending: `{selected_model, options_visible, verified}`.
+  sending: `{selected_model, options_visible, verified}`. The
+  primary read is the CLOSED picker's own label: the live UI
+  renders the selected model in a `picker-primary-text` span
+  (calibrated live 2026-12-08), so the selection — and strict
+  verification — usually needs no menu open at all; the opened
+  menu's checked item is the cross-check/fallback, and the menu
+  is opened by clicking that span's clickable ancestor.
 - **Error taxonomy** — one `error_kind` enum across results:
   `ok, usage_limit, logged_out, browser_down, browser_crash,
   disk_full, network, model_unverified, login_required, unknown`.
@@ -528,10 +538,14 @@ the URL.
 
 ## Known limitations
 
-- **All Gemini selectors are UNVERIFIED.** First real task on deploy:
+- **Most Gemini selectors are UNVERIFIED.** First real task on deploy:
   open the live Gemini UI, confirm/adjust every selector in
-  `gemini_driver.py` — especially the Task-mode toggle and the model
-  picker, which vary between UI variants.
+  `gemini_driver.py` — especially the Task-mode toggle, which varies
+  between UI variants. The model picker is the exception: its
+  selection label (`picker-primary-text`) was probed live on the
+  signed-in UI (2026-12-08) and is the primary read for
+  `gemini_get_model` / strict-model verification; only the menu-item
+  scraping behind it remains best-effort.
 - Task mode: Gemini's Task/Chat toggle behaviour (per-chat? per-account?)
   is unconfirmed; `set_task_mode` reports a warning instead of faking
   success when the control isn't found.

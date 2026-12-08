@@ -1790,12 +1790,15 @@ async def gemini_get_model(account: str = "default",
                            chat_id: str = "") -> dict:
     """Read the model picker's CURRENT selection for one account
     (on the given chat's page, or the account's app page):
-    {selected_model, options_visible, verified}. verified means
-    the open menu positively showed a selected entry — an
-    unopenable picker returns selected_model null and verified
-    false; labels are never invented. Pair with
-    gemini_send_prompt's strict_model when a send must not go
-    out under an unverified model."""
+    {selected_model, options_visible, verified}. The primary
+    source is the closed picker's own label (the
+    picker-primary-text span showing the selected model);
+    verified means that label — or the opened menu's checked
+    item — positively identified the selection. An unreadable
+    picker returns selected_model null and verified false;
+    labels are never invented. Pair with gemini_send_prompt's
+    strict_model when a send must not go out under an
+    unverified model."""
     try:
         label = sanitize_account_label(account)
         result = await registry.get(label).get_current_model(
