@@ -26,6 +26,7 @@ complete login through the headed/noVNC handover (see README).
 from __future__ import annotations
 
 import asyncio
+import functools
 import os
 import re
 import shutil
@@ -1086,6 +1087,90 @@ def is_thread_exhaustion_error(exc: BaseException | None) -> bool:
                for marker in THREAD_EXHAUSTION_MARKERS)
 
 
+# ---------------------------------------------------------------------------
+# Page/renderer crash self-healing
+#
+# Under the container's PID pressure (pids_max 512, ~91% used at
+# idle) a Chrome RENDERER can die while the browser process stays
+# alive: the account's Gemini page crashes and every later
+# operation fails with TargetClosedError / "Page crashed", yet the
+# driver still believes the browser is "up" — until now the only
+# cure was a manual browser_recover from outside (live incident
+# 2026-12-08, account hataritu70: browser_status kept reporting
+# "up" with its chats registered while every call hit the corpse).
+#
+# The healing loop implemented here:
+#   - DETECT: an operation raising a page-crash signature (see
+#     is_page_crash_error), or the page.on("crash") / context
+#     "close" events (wired in _watch_page / _launch_once) setting
+#     the driver's crashed flag.
+#   - INVALIDATE: the driver tears the corpse down best-effort
+#     (_invalidate_after_crash): context/Playwright closed with
+#     every error swallowed, chat registrations dropped, the
+#     crash recorded in _last_crash (reason + timestamp, surfaced
+#     by status/snapshot/health), and _launch_failed set so the
+#     next start() sweeps this profile's orphaned Chromes before
+#     launching — a crashed renderer can leave the browser
+#     process holding pids the container cannot spare.
+#   - RELAUNCH: the NEXT operation for the account launches fresh
+#     through the normal start() path — registry launch lock,
+#     strict cap, backoff, zombie sweep all apply unchanged, and
+#     because the crashed driver closed first, its own relaunch
+#     never counts as an extra browser toward the cap.
+#
+# In-flight semantics: the call that HITS the crash still fails
+# with the crash error (error_kind browser_crash) — an operation
+# is never silently re-executed (a send must not be re-posted on
+# a guess; the send idempotency guard / gemini_retry own that
+# decision). Healing is lazy: it is the next call that relaunches.
+# ---------------------------------------------------------------------------
+
+PAGE_CRASH_MARKERS = ("page crashed",
+                      "target closed",
+                      "session closed",
+                      "targetclosederror",
+                      "target page, context or browser has been closed",
+                      "browser has been closed",
+                      "page has been closed",
+                      "context has been closed")
+
+
+def is_page_crash_error(exc: BaseException | None) -> bool:
+    """True when an exception is a page/context crash signature:
+    Playwright's TargetClosedError (by type name, so an empty
+    message still counts) or any error whose text carries one of
+    PAGE_CRASH_MARKERS ("Page crashed", "Target closed",
+    "Session closed", "... has been closed"). Case-insensitive.
+    Pure — the transient "Execution context was destroyed"
+    navigation race deliberately does NOT match: it is not a
+    crash and must not tear a live browser down."""
+    if exc is None:
+        return False
+    if type(exc).__name__ == "TargetClosedError":
+        return True
+    message = str(exc).lower()
+    return any(marker in message for marker in PAGE_CRASH_MARKERS)
+
+
+def _crash_guarded(fn):
+    """Decorator for GeminiDriver operations: when the operation
+    raises a page-crash signature, invalidate the driver (tear
+    the corpse down, record the crash) and RE-RAISE — the hitting
+    call still reports error_kind browser_crash; the next call
+    relaunches. Non-crash errors pass through untouched."""
+
+    @functools.wraps(fn)
+    async def wrapper(self, *args, **kwargs):
+        try:
+            return await fn(self, *args, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - re-raised
+            if is_page_crash_error(exc):
+                await self._invalidate_after_crash(exc)
+            raise
+
+    return wrapper
+
+
 class LoginRequired(RuntimeError):
     """Raised when the persistent profile is not logged in to Google."""
 
@@ -1242,6 +1327,22 @@ class GeminiDriver:
         # driver's sweeps have killed (surfaced via browser_status
         # as zombies_swept_total).
         self.zombies_swept_total = 0
+        # Page-crash self-healing state (see the PAGE_CRASH block
+        # above is_page_crash_error): _page_crashed is the flag the
+        # page.on("crash") / context-close event handlers set;
+        # _last_crash is the durable record {"reason", "at",
+        # "detail"} of the most recent crash, surfaced by
+        # status()/snapshot()/health() so a supervisor can see
+        # THAT the browser went down, and why, after the fact.
+        # _closing_intentionally marks our own close() teardown so
+        # the context-close handler does not record it as a crash.
+        # _watched_pages holds id(page) for pages whose crash
+        # handlers are already attached (pages are per-launch;
+        # the set is cleared on every launch/invalidation).
+        self._page_crashed = False
+        self._last_crash: dict | None = None
+        self._closing_intentionally = False
+        self._watched_pages: set[int] = set()
         # Auto-approval of in-app approval prompts (see the
         # constants block): enabled unless AUTO_APPROVE opts out
         # (a constructor argument wins over the env). Clicks are
@@ -1308,6 +1409,12 @@ class GeminiDriver:
         lock, the cap guard + the launch itself run under it, so
         concurrent start() calls (any account) serialise and cannot
         both pass the cap check and overshoot MAX_BROWSERS."""
+        if self._page_crashed and self._ctx is not None:
+            # A renderer crash was flagged by the page/context
+            # event handlers since the last operation: tear the
+            # corpse down first, then fall through to a fresh
+            # launch (self-healing — see the PAGE_CRASH block).
+            await self._invalidate_after_crash("page_crash_event")
         if self._ctx is not None:
             return
         if self.launch_lock is not None:
@@ -1466,15 +1573,182 @@ class GeminiDriver:
             **ctx_kwargs,
             **launch_kwargs,
         )
+        # Page-crash self-healing: a fresh launch is a fresh set
+        # of page objects — reset the per-launch crash state and
+        # wire the crash/close event handlers (context close +
+        # every page the context starts with; pages created later
+        # are wired by _page_for/_any_page). _last_crash is NOT
+        # reset: it is the record of the most recent crash, kept
+        # across relaunches for status/health reporting.
+        self._page_crashed = False
+        self._watched_pages.clear()
+        try:
+            self._ctx.on("close", self._on_context_close)
+        except Exception:  # noqa: BLE001 - unwatched is safe
+            pass
+        try:
+            pages = list(self._ctx.pages)
+        except Exception:  # noqa: BLE001 - unwatched is safe
+            pages = []
+        for page in pages:
+            self._watch_page(page)
 
     async def close(self) -> None:
-        if self._ctx is not None:
-            await self._ctx.close()
-            self._ctx = None
-        if self._pw is not None:
-            await self._pw.stop()
-            self._pw = None
+        # Our own teardown: mark it so the context-close event
+        # handler does not record it as a crash, and clear any
+        # pending crash flag — an intentional close resolves the
+        # crashed state by definition (the _last_crash RECORD is
+        # kept; it is history, not state).
+        self._closing_intentionally = True
+        try:
+            if self._ctx is not None:
+                await self._ctx.close()
+                self._ctx = None
+            if self._pw is not None:
+                await self._pw.stop()
+                self._pw = None
+        finally:
+            self._closing_intentionally = False
+        self._page_crashed = False
+        self._watched_pages.clear()
         self._chats.clear()
+
+    # -- page-crash self-healing ------------------------------------
+
+    def _note_crash(self, reason: str,
+                    detail: str | None = None) -> None:
+        """Record a page/context crash: set the crashed flag and
+        keep the durable record status/health surface. Sync — the
+        Playwright event handlers call this directly."""
+        self._page_crashed = True
+        self._last_crash = {
+            "reason": reason,
+            "at": time.time(),
+            "detail": (detail[:200] if detail else None),
+        }
+
+    def _on_page_crash(self, *_args) -> None:
+        """page.on("crash") handler: the renderer died. Only the
+        flag is set here (event handlers must not do async
+        teardown); the next start()/status()/health() performs
+        the invalidation."""
+        self._note_crash("page_crash_event")
+        print(f"[page-crash] renderer crashed on "
+              f"{self.account_label or 'default'} (event)",
+              flush=True)
+
+    def _on_page_close(self, page=None, *_args) -> None:
+        """page.on("close") handler: a page closing is only a
+        crash signal when it leaves the context with NO open
+        pages and we did not close it ourselves — a single chat
+        page going away under a live context is not a driver
+        crash."""
+        if self._closing_intentionally or self._ctx is None:
+            return
+        try:
+            remaining = [p for p in self._ctx.pages
+                         if not p.is_closed()]
+        except Exception:  # noqa: BLE001 - unreadable = no evidence
+            return
+        if not remaining:
+            self._note_crash("page_closed")
+            print(f"[page-crash] last page closed on "
+                  f"{self.account_label or 'default'} (event)",
+                  flush=True)
+
+    def _on_context_close(self, *_args) -> None:
+        """context.on("close") handler: the browser/context went
+        away without our close() — a crash by definition. Our own
+        teardown is marked _closing_intentionally and skipped."""
+        if self._closing_intentionally:
+            return
+        self._note_crash("context_closed")
+        print(f"[page-crash] browser context closed on "
+              f"{self.account_label or 'default'} (event)",
+              flush=True)
+
+    def _watch_page(self, page: Page) -> None:
+        """Attach the crash/close event handlers to a page, once
+        per page object. Handler attachment itself must never
+        fail an operation (a page implementation without .on
+        just goes unwatched — operation exceptions still heal)."""
+        key = id(page)
+        if key in self._watched_pages:
+            return
+        self._watched_pages.add(key)
+        for event, handler in (("crash", self._on_page_crash),
+                               ("close", self._on_page_close)):
+            try:
+                page.on(event, handler)
+            except Exception:  # noqa: BLE001 - unwatched is safe
+                pass
+
+    async def _invalidate_after_crash(self, source) -> bool:
+        """Tear down a driver whose page/context crashed.
+
+        `source` is the crash exception or a short reason string
+        (event-driven invalidations). The crash is recorded in
+        _last_crash; the context/Playwright are closed
+        best-effort (a corpse's close() may itself raise — every
+        error is swallowed: this method NEVER raises), chat
+        registrations are dropped, and _launch_failed is set so
+        the next start() sweeps this profile's orphaned Chromes
+        before relaunching. Returns True when a live browser was
+        actually torn down.
+
+        Login handover is the one exception: while _login_mode
+        the headed browser belongs to the user's VNC session,
+        whose lifecycle login_start/login_done already own
+        (including their own sweep-and-retry) — the crash is
+        recorded, nothing is torn down."""
+        if isinstance(source, BaseException):
+            reason = type(source).__name__
+            detail = str(source)
+        else:
+            reason = str(source)
+            detail = None
+        self._note_crash(reason, detail)
+        # Consumed: this invalidation IS the handling of the
+        # flagged crash; leaving the flag set would make every
+        # later start() re-run a no-op invalidation.
+        self._page_crashed = False
+        if self._ctx is None:
+            return False
+        label = self.account_label or "default"
+        if self._login_mode:
+            print(f"[page-crash] {label}: {reason} during login "
+                  "handover — recorded only; the handover owns "
+                  "the browser", flush=True)
+            return False
+        ctx, pw = self._ctx, self._pw
+        # Down FIRST: status/health report the truth immediately
+        # and a following start() relaunches instead of finding
+        # a half-dead context. The teardown below is best-effort
+        # cleanup of what may be a wedged process; the zombie
+        # sweep on the next start() (via _launch_failed) reaps
+        # whatever it leaves behind.
+        self._ctx = None
+        self._pw = None
+        self._chats.clear()
+        self._watched_pages.clear()
+        self._launch_failed = True
+        self._closing_intentionally = True
+        try:
+            if ctx is not None:
+                try:
+                    await ctx.close()
+                except Exception:  # noqa: BLE001 - corpse teardown
+                    pass
+            if pw is not None:
+                try:
+                    await pw.stop()
+                except Exception:  # noqa: BLE001 - corpse teardown
+                    pass
+        finally:
+            self._closing_intentionally = False
+        print(f"[page-crash] {label}: {reason} — browser "
+              "invalidated; the next call relaunches", flush=True)
+        return True
 
     # -- launch reports (browser-cap enforcement) ----------------------
 
@@ -1991,16 +2265,27 @@ class GeminiDriver:
             return await self.status()
 
     async def status(self) -> dict:
+        if self._page_crashed and self._ctx is not None:
+            # Event-flagged crash: invalidate before reporting,
+            # so a crashed account reads "down", never "up".
+            await self._invalidate_after_crash("page_crash_event")
         if self._ctx is None:
             return {"browser": "down", "logged_in": None,
-                    "login_mode": self._login_mode, "open_chats": []}
-        page = await self._any_page()
+                    "login_mode": self._login_mode, "open_chats": [],
+                    "last_crash": self._last_crash}
         logged_in: bool | None = None
         try:
+            page = await self._any_page()
             await page.goto(GEMINI_APP, wait_until="domcontentloaded",
                             timeout=30_000)
             logged_in = await self._detect_login(page)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            if is_page_crash_error(exc):
+                await self._invalidate_after_crash(exc)
+                return {"browser": "down", "logged_in": None,
+                        "login_mode": self._login_mode,
+                        "open_chats": [],
+                        "last_crash": self._last_crash}
             logged_in = None
         return {
             "browser": "up",
@@ -2008,6 +2293,7 @@ class GeminiDriver:
             "login_mode": self._login_mode,
             "profile_dir": self.profile_dir,
             "open_chats": sorted(self._chats.keys()),
+            "last_crash": self._last_crash,
         }
 
     async def _login_state_on_current_page(self) -> bool | None:
@@ -2026,15 +2312,21 @@ class GeminiDriver:
         accounts in browser_status, where hijacking a chat page just
         to check login would be rude. A down browser reports down;
         nothing is launched."""
+        if self._page_crashed and self._ctx is not None:
+            # Event-flagged crash: invalidate before reporting,
+            # so a crashed account reads "down", never "up".
+            await self._invalidate_after_crash("page_crash_event")
         if self._ctx is None:
             return {"browser": "down", "logged_in": None,
                     "login_mode": self._login_mode,
-                    "profile_dir": self.profile_dir, "open_chats": []}
+                    "profile_dir": self.profile_dir, "open_chats": [],
+                    "last_crash": self._last_crash}
         return {"browser": "up",
                 "logged_in": await self._login_state_on_current_page(),
                 "login_mode": self._login_mode,
                 "profile_dir": self.profile_dir,
-                "open_chats": sorted(self._chats.keys())}
+                "open_chats": sorted(self._chats.keys()),
+                "last_crash": self._last_crash}
 
     async def overview(self) -> dict:
         """This account's slice of accounts_overview: login state
@@ -2043,9 +2335,13 @@ class GeminiDriver:
         same cheap Stop-button check get_state uses. A chat whose
         page is gone (or errors) reports "unknown". Read-only:
         launches nothing, navigates nothing."""
+        if self._page_crashed and self._ctx is not None:
+            # Event-flagged crash: invalidate before reporting,
+            # so a crashed account reads "down", never "up".
+            await self._invalidate_after_crash("page_crash_event")
         if self._ctx is None:
             return {"browser": "down", "logged_in": None,
-                    "open_chats": []}
+                    "open_chats": [], "last_crash": self._last_crash}
         chats = []
         for chat_id in sorted(self._chats.keys()):
             state = "unknown"
@@ -2060,7 +2356,8 @@ class GeminiDriver:
             chats.append({"chat_id": chat_id, "state": state})
         return {"browser": "up",
                 "logged_in": await self._login_state_on_current_page(),
-                "open_chats": chats}
+                "open_chats": chats,
+                "last_crash": self._last_crash}
 
     # -- health ------------------------------------------------------------
 
@@ -2103,12 +2400,31 @@ class GeminiDriver:
         without launching anything: a down browser reports
         browser_down (gemini_health must never start a browser just
         to look). The current page is inspected as-is (no
-        navigation), like snapshot()."""
+        navigation), like snapshot(). A page found crashed is
+        invalidated on the spot (see _invalidate_after_crash), so
+        this report — and every later one — reads the browser as
+        down with the crash in last_crash, and the next operation
+        relaunches fresh."""
         base = {"login_mode": self._login_mode,
                 "profile_dir": self.profile_dir,
-                "open_chats": sorted(self._chats.keys())}
+                "open_chats": sorted(self._chats.keys()),
+                "last_crash": self._last_crash}
+        if self._page_crashed and self._ctx is not None:
+            # Event-flagged crash: invalidate before classifying,
+            # so the account reports crashed/down, never "up".
+            await self._invalidate_after_crash("page_crash_event")
+            base = {"login_mode": self._login_mode,
+                    "profile_dir": self.profile_dir,
+                    "open_chats": sorted(self._chats.keys()),
+                    "last_crash": self._last_crash}
         if self._ctx is None:
-            return {"health": "browser_down", "browser": "down",
+            # Down BECAUSE a crash invalidated the driver reads
+            # as browser_crash (the informative headline); a
+            # never-launched / intentionally closed browser is
+            # plain browser_down.
+            return {"health": ("browser_crash" if self._last_crash
+                               else "browser_down"),
+                    "browser": "down",
                     "logged_in": None, "generating": False,
                     "usage_limit_detected": False, **base}
         facts: dict = {"browser_up": True, "page_alive": False,
@@ -2118,7 +2434,19 @@ class GeminiDriver:
             page = await self._any_page()
             await page.evaluate("() => 1")
             facts["page_alive"] = True
-        except Exception:  # noqa: BLE001 - a dead context IS the fact
+        except Exception as exc:  # noqa: BLE001 - a dead page IS the fact
+            if is_page_crash_error(exc):
+                # Self-heal: tear the corpse down NOW so this
+                # report (and every later one) reads down, and
+                # the next operation relaunches fresh.
+                await self._invalidate_after_crash(exc)
+                base = {"login_mode": self._login_mode,
+                        "profile_dir": self.profile_dir,
+                        "open_chats": sorted(self._chats.keys()),
+                        "last_crash": self._last_crash}
+                return {"health": "browser_crash", "browser": "down",
+                        "logged_in": None, "generating": False,
+                        "usage_limit_detected": False, **base}
             return {"health": "browser_crash", "browser": "up",
                     "logged_in": None, "generating": False,
                     "usage_limit_detected": False, **base}
@@ -2149,6 +2477,7 @@ class GeminiDriver:
                 "generating": facts["generating"],
                 "usage_limit_detected": facts["usage_limit"], **base}
 
+    @_crash_guarded
     async def get_user_messages(self, chat_id: str) -> list[str]:
         """The user's own message texts in a chat, read from the
         live page (DOM order). Used by the retry double-send guard.
@@ -2162,6 +2491,7 @@ class GeminiDriver:
 
     # -- models + limits ---------------------------------------------------
 
+    @_crash_guarded
     async def get_models(self) -> dict:
         """Read what the model picker offers on the new-chat
         view: the visible model labels (from the opened menu),
@@ -2231,6 +2561,7 @@ class GeminiDriver:
         return {"usage_limit_text": usage_limit_text,
                 "reset_time_text": reset_time_text}
 
+    @_crash_guarded
     async def get_limits(self) -> dict:
         """Whatever limit info the UI actually shows, gathered from
         the app page's visible text AND the model-picker menu's
@@ -2431,6 +2762,7 @@ class GeminiDriver:
             return []
         return self._agent_entries_from_candidates(candidates)
 
+    @_crash_guarded
     async def get_agents(self, chat_id: str) -> dict:
         """What the Task-mode UI itself shows about its internal
         agents/steps for this chat: the visible step entries with
@@ -2479,8 +2811,12 @@ class GeminiDriver:
     async def _any_page(self) -> Page:
         assert self._ctx is not None
         if self._ctx.pages:
-            return self._ctx.pages[0]
-        return await self._ctx.new_page()
+            page = self._ctx.pages[0]
+            self._watch_page(page)
+            return page
+        page = await self._ctx.new_page()
+        self._watch_page(page)
+        return page
 
     async def _any_visible(self, page: Page, selector: str) -> bool:
         """True only if at least one match of `selector` is visible.
@@ -2593,6 +2929,7 @@ class GeminiDriver:
         if chat_id != "new" and chat_id in self._chats:
             return self._chats[chat_id].page
         page = await self._ctx.new_page()
+        self._watch_page(page)
         if chat_id == "new":
             await page.goto(GEMINI_APP, wait_until="domcontentloaded",
                             timeout=60_000)
@@ -2608,6 +2945,7 @@ class GeminiDriver:
 
     # -- whole-browser inspection (no chat required) -----------------------
 
+    @_crash_guarded
     async def main_screenshot(self) -> bytes:
         """PNG screenshot of the driver's current/main page — whatever is
         open right now. Launches the browser first if it is down. Does
@@ -2617,6 +2955,7 @@ class GeminiDriver:
         page = await self._any_page()
         return await page.screenshot(full_page=False)
 
+    @_crash_guarded
     async def page_info(self) -> dict:
         """Describe the current/main page for selector calibration:
         {url, title, visible_text_sample, elements[]}. Launches the
@@ -2631,6 +2970,7 @@ class GeminiDriver:
             "elements": data.get("elements", []),
         }
 
+    @_crash_guarded
     async def probe(self, selector: str | None = None,
                     text: str | None = None, contains: bool = False,
                     chat_id: str | None = None,
@@ -2657,6 +2997,7 @@ class GeminiDriver:
 
     # -- chat operations ---------------------------------------------------
 
+    @_crash_guarded
     async def new_chat(self) -> dict:
         async with self._lock:
             page = await self._page_for("new")
@@ -2763,6 +3104,7 @@ class GeminiDriver:
                 break
         return chats, attempts
 
+    @_crash_guarded
     async def list_chats(self) -> dict:
         # Cold-start robustness: _any_page() needs a launched
         # context, so a down browser must be started first (the
@@ -2783,6 +3125,7 @@ class GeminiDriver:
         return {"chats": chats,
                 "open_chat_ids": sorted(self._chats.keys())}
 
+    @_crash_guarded
     async def switch_chat(self, chat_id: str) -> dict:
         page = await self._page_for(chat_id)
         # Wait out the conversation render (result discarded): a
@@ -3176,6 +3519,7 @@ class GeminiDriver:
                          "picker label nor the menu re-read shows "
                          "it selected")}
 
+    @_crash_guarded
     async def get_current_model(self, chat_id: str | None = None) -> dict:
         """Read the model picker's current selection on a chat
         page (or the account's current page): {selected_model,
@@ -3213,6 +3557,7 @@ class GeminiDriver:
                          "picker-primary-text label and the menu "
                          "did not open)")}
 
+    @_crash_guarded
     async def send_prompt(self, chat_id: str, text: str,
                           task_mode: bool = False,
                           model: str | None = None,
@@ -3336,6 +3681,7 @@ class GeminiDriver:
                 break
         return replies, attempts
 
+    @_crash_guarded
     async def get_state(self, chat_id: str) -> dict:
         page = await self._page_for(chat_id)
         generating = await self._is_generating(page)
@@ -3781,6 +4127,7 @@ class GeminiDriver:
         short, longer = (a, b) if len(a) <= len(b) else (b, a)
         return len(short) >= 40 and longer.startswith(short)
 
+    @_crash_guarded
     async def approve_pending_dialog(self, chat_id: str,
                                      entry: dict) -> dict:
         """Manually approve ONE recorded pending dialog (the
@@ -3892,6 +4239,7 @@ class GeminiDriver:
         return {**base, "approved": False,
                 "reason": "dialog_gone"}
 
+    @_crash_guarded
     async def stop(self, chat_id: str) -> dict:
         page = await self._page_for(chat_id)
         btn = page.locator(SEL_STOP_BUTTON)  # UNVERIFIED
@@ -3901,6 +4249,7 @@ class GeminiDriver:
         await btn.first.click()
         return {"chat_id": chat_id, "stopped": True}
 
+    @_crash_guarded
     async def upload_file(self, chat_id: str, path: str) -> dict:
         if not os.path.isfile(path):
             raise FileNotFoundError(path)
@@ -3921,10 +4270,12 @@ class GeminiDriver:
         await chooser.set_files(path)
         return {"chat_id": chat_id, "uploaded": os.path.basename(path)}
 
+    @_crash_guarded
     async def screenshot(self, chat_id: str) -> bytes:
         page = await self._page_for(chat_id)
         return await page.screenshot(full_page=False)
 
+    @_crash_guarded
     async def download_latest(self, chat_id: str,
                               dest_dir: str) -> dict:
         """Download the latest reply's downloadable artifact, for real.
@@ -3970,6 +4321,11 @@ class GeminiDriver:
             dest = os.path.join(dest_dir, name)
             await download.save_as(dest)
         except Exception as exc:  # noqa: BLE001 - reported, not hidden
+            if is_page_crash_error(exc):
+                # The note-return contract swallows the raise,
+                # so the crash guard cannot see it — invalidate
+                # explicitly, or the corpse stays "up".
+                await self._invalidate_after_crash(exc)
             return {"downloaded": False,
                     "note": f"download control clicked but no "
                             f"download completed: {exc!r}"}
