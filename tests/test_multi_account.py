@@ -15,7 +15,7 @@ Unit checks (no server, no browser):
 
 TestClient smoke (in-process MCP, throwaway token, tmp profile
 dirs — no browser is ever launched):
-  - tools/list -> 27 tools, incl. accounts_overview, and the gemini
+  - tools/list -> 28 tools, incl. accounts_overview, and the gemini
     tools carry an "account" parameter
   - browser_status -> top-level default-account fields PLUS an
     "accounts" map that includes "default"
@@ -192,14 +192,14 @@ def smoke_checks(tmp):
             check(f"call {name} status", resp.status_code, 200)
             return _tool_result(_result_payload(resp))
 
-        # tools/list: 27 tools, accounts_overview present, account
+        # tools/list: 28 tools, accounts_overview present, account
         # param on the gemini tools.
         r = client.post("/mcp",
                         json={"jsonrpc": "2.0", "id": 2,
                               "method": "tools/list", "params": {}},
                         headers=headers)
         tools = _result_payload(r)["result"]["tools"]
-        check("smoke tools/list count", len(tools), 27)
+        check("smoke tools/list count", len(tools), 28)
         by_name = {t["name"]: t for t in tools}
         check("accounts_overview present",
               "accounts_overview" in by_name, True)
@@ -213,7 +213,7 @@ def smoke_checks(tmp):
                      "browser_recover", "gemini_get_history",
                      "gemini_health", "gemini_retry",
                      "gemini_get_models", "gemini_get_limits",
-                     "gemini_get_agents"):
+                     "gemini_get_agents", "gemini_get_approvals"):
             props = by_name[name]["inputSchema"].get("properties", {})
             check(f"{name} has account param", "account" in props, True)
 

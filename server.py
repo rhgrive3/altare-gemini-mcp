@@ -30,6 +30,14 @@ Env vars:
   UPLOAD_DIR   where gemini_upload_file may read files from (default /data/files)
   JOBS_FILE    jobs-ledger path (default /data/jobs.json — under the
                data folder so send/state history survives redeploys)
+  APPROVALS_FILE approvals-log path (default /data/approvals.json —
+               under the data folder; every auto-approved dialog is
+               recorded there, see gemini_get_approvals)
+  AUTO_APPROVE "1" (default) lets the driver click Gemini in-app
+               approval prompts itself (strict scope: no auth pages,
+               no credential inputs, no payment/consent/destructive
+               dialogs — those surface as pending_dialog instead).
+               "0" disables clicking; detection still runs.
   MAX_BROWSERS cap on simultaneously running account browsers
                (default 2 — the 4 GiB container cannot run more;
                profiles on disk are unlimited). Before a launch
@@ -77,6 +85,7 @@ from gemini_driver import (
     LoginRequired,
     sanitize_account_label,
 )
+from approvals_log import ApprovalsLog
 from jobs_ledger import JobsLedger
 
 TOKEN = os.environ.get("MCP_TOKEN", "")
@@ -87,6 +96,8 @@ PROFILE_DIR = os.environ.get("PROFILE_DIR", "/data/profile")
 ACCOUNTS_DIR = os.environ.get("ACCOUNTS_DIR", "/data/profiles")
 UPLOAD_DIR = os.environ.get("UPLOAD_DIR", "/data/files")
 JOBS_FILE = os.environ.get("JOBS_FILE", "/data/jobs.json")
+APPROVALS_FILE = os.environ.get("APPROVALS_FILE",
+                                "/data/approvals.json")
 PORT = int(os.environ.get("PORT", "8000"))
 HEADLESS = os.environ.get("HEADLESS", "1") != "0"
 NOVNC_DIR = Path(os.environ.get("NOVNC_DIR", "/opt/novnc"))
@@ -99,9 +110,14 @@ verifier = StaticTokenVerifier(
 )
 
 mcp = FastMCP("gemini-remote", auth=verifier)
+# Approvals log (auto-approval audit trail on disk; see
+# approvals_log.py). Recording is best-effort by design — a log
+# failure never fails the click it records.
+approvals_log = ApprovalsLog(APPROVALS_FILE)
 registry = DriverRegistry(accounts_dir=ACCOUNTS_DIR,
                           legacy_profile_dir=PROFILE_DIR,
-                          headless=HEADLESS)
+                          headless=HEADLESS,
+                          approvals_log=approvals_log)
 # Back-compat alias: the default account's driver (created, NOT
 # launched). Everything else should go through the registry with an
 # explicit account label.
@@ -491,6 +507,11 @@ async def gemini_send_prompt(chat_id: str, text: str,
     Returns the resolved chat_id and state ("generating" right after send).
     Every attempt (success, unconfirmed, or raised) is recorded in
     the jobs ledger — see gemini_get_jobs / gemini_retry.
+    After the send, the driver briefly watches the new generation
+    for an approval dialog: with AUTO_APPROVE on (default), an
+    in-scope approval is clicked and reported as "auto_approved";
+    an excluded dialog (payment/consent/credential/destructive)
+    is reported as "pending_dialog" and never clicked.
     """
     try:
         label = sanitize_account_label(account)
@@ -517,7 +538,15 @@ async def gemini_get_state(chat_id: str,
                            account: str = "default") -> dict:
     """Return generating/finished state and the latest reply text of
     a chat in one account. The observation is also written to the
-    jobs ledger (see gemini_get_history)."""
+    jobs ledger (see gemini_get_history).
+
+    The result also carries "auto_approved": approval dialogs the
+    auto-approve mechanism clicked for this chat since the
+    previous get_state call (see gemini_get_approvals for the
+    durable log) — and, when a dialog that must NOT be
+    auto-approved is on screen (payment/consent/credential/
+    destructive wording, or clicking disabled), "pending_dialog"
+    describing it. Nothing excluded is ever clicked."""
     try:
         label = sanitize_account_label(account)
         result = await registry.get(label).get_state(chat_id)
@@ -670,6 +699,29 @@ async def gemini_get_history(account: str = "default",
                     "found": False,
                     "note": "no ledger record for this chat"}
         return {"account": label, "found": True, "job": job}
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+
+
+@mcp.tool
+async def gemini_get_approvals(account: str = "",
+                               chat_id: str = "") -> dict:
+    """List auto-approved dialogs from the approvals log (newest
+    first): every approval button the auto-approve mechanism has
+    clicked, as {account, chat_id, button_text, dialog_text, at}.
+
+    This is the audit trail for AUTO_APPROVE — if the driver
+    clicked it, it is recorded here. Reads DISK only — it works
+    while every browser is down. Pass account="" (default) for
+    all accounts, or one account label; chat_id narrows to one
+    chat. Dialogs that were detected but NOT auto-approved
+    (payment / consent / credential / destructive, or clicking
+    disabled) are not logged here — they surface as
+    pending_dialog in gemini_get_state results instead."""
+    try:
+        label = sanitize_account_label(account) if account else None
+        entries = approvals_log.list_entries(label, chat_id or None)
+        return {"count": len(entries), "approvals": entries}
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
