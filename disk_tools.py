@@ -1,0 +1,279 @@
+"""Disk-usage reporting and Chrome-cache cleanup for the data dir.
+
+Why this exists: the Altare data folder is capped at 15 GiB and on
+2026-12-08 it read 14.26 GiB used. The persistent part of /data is
+the Chrome profiles (one per Google account) plus uploads and the
+jobs/approvals JSON files. Chrome profiles grow mostly through
+their caches, so this module provides:
+
+  - resolve_data_dir()  — where the data dir is, resolved the same
+    way server.py resolves PROFILE_DIR / ACCOUNTS_DIR (both live
+    directly under it), with a DATA_DIR env override.
+  - build_usage_report() — read-only size attribution: per
+    top-level entry of the data dir, and per profile a breakdown
+    by immediate child name, so an operator can SEE what eats the
+    disk before deleting anything.
+  - cleanup_profiles() / cleanup_profile() — delete ONLY a fixed
+    whitelist of cache locations inside profiles whose browser is
+    down. Login state (Cookies, Login Data, Local Storage,
+    IndexedDB, Preferences, ...) is never on the list, so a
+    cleanup cannot log anyone out.
+
+Everything here is pure filesystem work — no browser is launched
+and no Playwright import is needed — so the functions are unit
+tested against fake trees (tests/test_disk_tools.py).
+
+Path safety: every deletion target is resolved and must stay
+inside its (resolved) profile dir; a cache name that is a symlink
+pointing outside the profile is refused, never followed.
+"""
+
+from __future__ import annotations
+
+import glob
+import os
+import shutil
+
+# ---------------------------------------------------------------------------
+# Data-dir resolution
+# ---------------------------------------------------------------------------
+
+def resolve_data_dir(profile_dir: str, accounts_dir: str,
+                     environ: dict | None = None) -> str:
+    """Resolve the data dir (the Altare data folder, /data).
+
+    DATA_DIR in the environment wins when set. Otherwise the data
+    dir is the common parent of the profile locations: PROFILE_DIR
+    (/data/profile) and ACCOUNTS_DIR (/data/profiles) both live
+    directly under it in every supported layout. When the two
+    parents disagree (a hand-rolled layout), PROFILE_DIR's parent
+    wins — it holds the original default-account login."""
+    env = os.environ if environ is None else environ
+    explicit = str(env.get("DATA_DIR") or "").strip()
+    if explicit:
+        return os.path.abspath(explicit)
+    parents = []
+    for path in (profile_dir, accounts_dir):
+        if path:
+            parents.append(os.path.dirname(os.path.abspath(path)))
+    if not parents:
+        return os.path.abspath(os.sep + "data")
+    if len(parents) == 2 and parents[0] == parents[1]:
+        return parents[0]
+    return parents[0]
+
+
+# ---------------------------------------------------------------------------
+# Size walks (read-only)
+# ---------------------------------------------------------------------------
+
+def tree_size(path: str) -> int:
+    """Total bytes of a file or a directory tree. Symlinks are
+    counted as their own link size and never followed (a profile
+    must not be able to inflate — or incriminate — some other
+    tree). Unreadable / vanishing entries count as 0: this is a
+    report, not an audit."""
+    try:
+        if os.path.islink(path) or not os.path.isdir(path):
+            return os.path.getsize(path)
+    except OSError:
+        return 0
+    total = 0
+    for root, _dirs, files in os.walk(path, followlinks=False):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                continue
+    return total
+
+
+def breakdown(path: str, limit: int = 10) -> dict:
+    """Size attribution for one directory: every immediate child
+    (subdirectory sized recursively, loose file by its own size),
+    sorted largest first and truncated to `limit` entries, plus
+    the directory's total. Child names are the keys an operator
+    recognises ("Default", "Cache", "Local Storage", ...)."""
+    entries = []
+    total = 0
+    try:
+        children = sorted(os.listdir(path))
+    except OSError:
+        children = []
+    for name in children:
+        size = tree_size(os.path.join(path, name))
+        total += size
+        entries.append({"name": name, "bytes": size})
+    entries.sort(key=lambda e: (-e["bytes"], e["name"]))
+    return {"path": path, "total_bytes": total,
+            "entries": entries[:limit]}
+
+
+def build_usage_report(data_dir: str,
+                       profiles: list[tuple[str, str]]) -> dict:
+    """The server_disk_usage payload.
+
+    `profiles` is [(account label, profile dir), ...] as resolved
+    by the server's registry (the default account may live OUTSIDE
+    accounts_dir — it adopts the legacy PROFILE_DIR — so profiles
+    are passed in, never re-derived here).
+
+    Returns {data_dir, filesystem: {total, used, free} | None,
+    total_bytes, entries: [top-level breakdown], profiles:
+    {label: breakdown}}. Pure disk reads; launches nothing."""
+    report: dict = {"data_dir": data_dir}
+    try:
+        usage = shutil.disk_usage(data_dir)
+        report["filesystem"] = {"total": usage.total,
+                                "used": usage.used,
+                                "free": usage.free}
+    except OSError:
+        report["filesystem"] = None
+    top = breakdown(data_dir, limit=100)
+    report["total_bytes"] = top["total_bytes"]
+    report["entries"] = top["entries"]
+    per_profile = {}
+    for label, path in profiles:
+        per_profile[label] = breakdown(path)
+    report["profiles"] = per_profile
+    return report
+
+
+# ---------------------------------------------------------------------------
+# Cache cleanup
+#
+# The whitelist is the whole safety story: ONLY the relative paths
+# below are ever deleted, each tried at the profile root and under
+# "Default/" (Chrome keeps most of them in the profile's Default
+# folder; some builds put GPU/shader caches at the root). Anything
+# not on this list — Cookies, Login Data, Web Data, Preferences,
+# Local Storage, IndexedDB, Sessions, History — is login state or
+# user data and is never touched.
+# ---------------------------------------------------------------------------
+
+CACHE_SUBPATHS: tuple[str, ...] = (
+    "Cache",
+    "Code Cache",
+    "GPUCache",
+    "ShaderCache",
+    "GrShaderCache",
+    "DawnCache",
+    "blob_storage",
+    os.path.join("Service Worker", "CacheStorage"),
+    os.path.join("Crashpad", "reports"),
+)
+
+# Chrome's metrics writer leaves temp files next to the profile
+# root (and in Default/) while running; stale ones are garbage.
+BROWSERMETRICS_TMP_PATTERN = "BrowserMetrics*.tmp"
+
+# Defensive second gate: even if a future whitelist entry were
+# mis-aimed, a target whose final component is one of these names
+# is refused outright.
+PROTECTED_NAMES = frozenset({
+    "Cookies", "Cookies-journal", "Login Data", "Login Data-journal",
+    "Web Data", "Web Data-journal", "Preferences", "Secure Preferences",
+    "Local Storage", "Session Storage", "IndexedDB", "Sessions",
+    "History", "History-journal", "Bookmarks", "Favicons",
+})
+
+
+def _profile_bases(profile_dir: str) -> list[str]:
+    """The roots cache locations are tried under: the profile dir
+    itself and its Default/ folder (when present)."""
+    bases = [profile_dir]
+    default_dir = os.path.join(profile_dir, "Default")
+    if os.path.isdir(default_dir):
+        bases.append(default_dir)
+    return bases
+
+
+def plan_profile_cleanup(profile_dir: str) -> list[str]:
+    """Absolute paths that cleanup_profile WOULD delete for one
+    profile: every whitelisted cache location that currently
+    exists, at the profile root and under Default/, plus stale
+    BrowserMetrics temp files. Existence only — safety resolution
+    happens at deletion time."""
+    targets: list[str] = []
+    for base in _profile_bases(profile_dir):
+        for sub in CACHE_SUBPATHS:
+            candidate = os.path.join(base, sub)
+            if os.path.lexists(candidate):
+                targets.append(candidate)
+        for tmp in sorted(glob.glob(os.path.join(
+                base, BROWSERMETRICS_TMP_PATTERN))):
+            if os.path.isfile(tmp):
+                targets.append(tmp)
+    return targets
+
+
+def _delete_target(target: str) -> int:
+    """Delete one planned target, returning the bytes it held.
+    A symlink is unlinked itself (its referent is never removed
+    through the link); a real directory goes via rmtree; a file
+    via unlink."""
+    size = tree_size(target)
+    if os.path.islink(target) or not os.path.isdir(target):
+        os.unlink(target)
+    else:
+        shutil.rmtree(target)
+    return size
+
+
+def cleanup_profile(profile_dir: str) -> dict:
+    """Delete the whitelisted caches of ONE profile whose browser
+    is down (the caller enforces the down check — see
+    cleanup_profiles). Every target is resolved first and must
+    stay inside the resolved profile dir; anything escaping (a
+    cache name symlinked outside) is refused, not followed.
+    Returns {profile_dir, freed_bytes, removed, refused, errors}."""
+    result: dict = {"profile_dir": profile_dir, "freed_bytes": 0,
+                    "removed": [], "refused": [], "errors": []}
+    root = os.path.realpath(profile_dir)
+    for target in plan_profile_cleanup(profile_dir):
+        resolved = os.path.realpath(target)
+        if os.path.basename(resolved) in PROTECTED_NAMES:
+            result["refused"].append(
+                {"path": target, "reason": "protected name"})
+            continue
+        if resolved != root and not resolved.startswith(root + os.sep):
+            result["refused"].append(
+                {"path": target,
+                 "reason": "resolves outside the profile dir"})
+            continue
+        try:
+            freed = _delete_target(target)
+        except OSError as exc:
+            result["errors"].append(
+                {"path": target, "error": str(exc)})
+            continue
+        result["freed_bytes"] += freed
+        result["removed"].append(target)
+    return result
+
+
+def cleanup_profiles(profiles: list[tuple[str, str]],
+                     running: set[str]) -> dict:
+    """Cleanup orchestration for server_cleanup_caches.
+
+    `profiles` is [(account label, profile dir), ...]; `running`
+    is the set of labels whose browser is currently up. A running
+    profile is SKIPPED untouched — deleting cache files from under
+    a live Chrome would corrupt its in-flight state — and reported
+    in "skipped". Down profiles go through cleanup_profile.
+    Returns {profiles: {label: cleanup_profile result}, skipped:
+    [{account, reason}], total_freed_bytes}."""
+    results: dict = {}
+    skipped: list[dict] = []
+    total = 0
+    for label, path in profiles:
+        if label in running:
+            skipped.append({"account": label,
+                            "reason": "browser running"})
+            continue
+        outcome = cleanup_profile(path)
+        outcome = {"account": label, **outcome}
+        results[label] = outcome
+        total += outcome["freed_bytes"]
+    return {"profiles": results, "skipped": skipped,
+            "total_freed_bytes": total}

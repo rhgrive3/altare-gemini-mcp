@@ -33,6 +33,10 @@ Env vars:
   APPROVALS_FILE approvals-log path (default /data/approvals.json —
                under the data folder; every auto-approved dialog is
                recorded there, see gemini_get_approvals)
+  DATA_DIR     the Altare data folder (default: resolved as the
+               common parent of PROFILE_DIR / ACCOUNTS_DIR, i.e.
+               /data); only used by the server_disk_usage /
+               server_cleanup_caches tools
   AUTO_APPROVE "1" (default) lets the driver click Gemini in-app
                approval prompts itself (strict scope: no auth pages,
                no credential inputs, no payment/consent/destructive
@@ -86,6 +90,7 @@ from gemini_driver import (
     sanitize_account_label,
 )
 from approvals_log import ApprovalsLog
+from disk_tools import build_usage_report, cleanup_profiles, resolve_data_dir
 from jobs_ledger import JobsLedger
 
 TOKEN = os.environ.get("MCP_TOKEN", "")
@@ -725,6 +730,62 @@ async def gemini_get_approvals(account: str = "",
         label = sanitize_account_label(account) if account else None
         entries = approvals_log.list_entries(label, chat_id or None)
         return {"count": len(entries), "approvals": entries}
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+
+
+# ---------------------------------------------------------------------------
+# Server disk (data-folder usage + Chrome cache cleanup)
+#
+# The data folder is 15 GiB and read 14.26 GiB used on 2026-12-08,
+# almost all of it Chrome profile caches across the accounts. The
+# two tools below are the see-it / reclaim-it pair; both are pure
+# disk operations (disk_tools.py) — neither launches a browser.
+# ---------------------------------------------------------------------------
+
+def _known_profiles() -> list[tuple[str, str]]:
+    """(account label, profile dir) for every known account, as
+    resolved (and pinned) by the registry. Resolving a profile dir
+    never launches a browser."""
+    return [(label, registry.profile_dir_for(label))
+            for label in registry.known_labels()]
+
+
+@mcp.tool
+async def server_disk_usage() -> dict:
+    """Report what occupies the data folder (the Altare /data
+    disk, 15 GiB): {data_dir, filesystem: {total, used, free},
+    total_bytes, entries (bytes per top-level entry), profiles:
+    {account: {total_bytes, entries (top-10 breakdown by subdir
+    name)}}}. Read-only — launches no browser. Pair with
+    server_cleanup_caches to reclaim the cache share."""
+    try:
+        data_dir = resolve_data_dir(PROFILE_DIR, ACCOUNTS_DIR,
+                                    os.environ)
+        return build_usage_report(data_dir, _known_profiles())
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+
+
+@mcp.tool
+async def server_cleanup_caches() -> dict:
+    """Delete Chrome CACHE data from every account profile whose
+    browser is currently DOWN, and report the freed bytes.
+
+    Only a fixed whitelist of cache locations is ever removed
+    (Cache, Code Cache, GPUCache, ShaderCache, GrShaderCache,
+    DawnCache, blob_storage, Service Worker/CacheStorage,
+    Crashpad/reports, stale BrowserMetrics temp files — at the
+    profile root and under Default/). Login state is never
+    touched: Cookies, Login Data, Local Storage, IndexedDB,
+    Preferences and friends are not on the list, so nobody is
+    logged out. Profiles whose browser is RUNNING are skipped
+    (listed under "skipped") — files are never pulled from under
+    a live Chrome. Every target is resolved and refused if it
+    would escape its profile dir."""
+    try:
+        running = set(registry.running_labels())
+        return cleanup_profiles(_known_profiles(), running)
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
