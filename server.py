@@ -769,6 +769,216 @@ async def gemini_get_limits(account: str = "default") -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Batch send + completion watching (features 1-2)
+#
+# Concurrency: MAX_BATCH_CONCURRENCY sends in flight at once across
+# ALL accounts. Each running Chromium costs ~0.5-1 GiB of the
+# container's 4 GiB, and sends to the SAME account additionally
+# serialise on that driver's lock (its pages share one context) —
+# so the batch parallelises across accounts and queues politely
+# within one. MAX_WAIT_SECONDS caps a gemini_wait_any call
+# server-side at 600s regardless of the requested timeout.
+# ---------------------------------------------------------------------------
+
+MAX_BATCH_ITEMS = 25
+MAX_BATCH_CONCURRENCY = 3
+MAX_WAIT_SECONDS = 600
+WAIT_POLL_SECONDS = 5.0
+
+
+async def _batch_send_one(index: int, item) -> dict:
+    """One gemini_batch_send item, fully isolated: any problem
+    becomes this item's {ok: false, error} entry, never an
+    exception. Successful AND failed attempts are recorded in the
+    jobs ledger."""
+    if not isinstance(item, dict):
+        return {"index": index, "ok": False, "error": "BadItem",
+                "detail": f"item must be an object, got "
+                          f"{type(item).__name__}"}
+    account = item.get("account") or "default"
+    chat_id = item.get("chat_id") or ""
+    text = item.get("text") or ""
+    task_mode = bool(item.get("task_mode", False))
+    model = item.get("model", "Neon")
+    if not chat_id or not text:
+        return {"index": index, "account": account, "ok": False,
+                "error": "MissingField",
+                "detail": "each item needs chat_id and text"}
+    try:
+        label = sanitize_account_label(account)
+    except Exception as exc:  # noqa: BLE001
+        return {"index": index, "account": account, "ok": False,
+                **_err(exc)}
+    try:
+        result = await registry.get(label).send_prompt(
+            chat_id, text, task_mode=task_mode, model=model or None)
+    except Exception as exc:  # noqa: BLE001 - isolated per item
+        _record_send(label, chat_id, text, task_mode, model or None,
+                     error=exc)
+        return {"index": index, "account": label, "ok": False,
+                **_err(exc)}
+    _record_send(label, chat_id, text, task_mode, model or None,
+                 result=result)
+    return {"index": index, "account": label, "ok": True,
+            "chat_id": result.get("chat_id"),
+            "state": result.get("state"), "result": result}
+
+
+async def _run_batch(items: list, send_one) -> list[dict]:
+    """Run items through send_one(index, item) with at most
+    MAX_BATCH_CONCURRENCY in flight; results come back in REQUEST
+    ORDER. send_one must convert its own failures to result dicts
+    (the real _batch_send_one does); gather() preserves order."""
+    semaphore = asyncio.Semaphore(MAX_BATCH_CONCURRENCY)
+
+    async def guarded(index: int, item) -> dict:
+        async with semaphore:
+            return await send_one(index, item)
+
+    return list(await asyncio.gather(
+        *(guarded(i, item) for i, item in enumerate(items))))
+
+
+@mcp.tool
+async def gemini_batch_send(items: list) -> dict:
+    """Send different prompts to many chats in ONE call.
+
+    items: [{account?, chat_id ("new" or an existing id), text,
+             task_mode?, model?}, ...] — account defaults to
+    "default", model to "Neon", task_mode to false. At most 25
+    items per call (extras return per-item errors); at most 3
+    sends run concurrently (RAM: each account browser costs
+    ~0.5-1 GiB of 4 GiB), and sends to the same account serialise
+    on that account's driver. Returns {count, results} with one
+    entry per item IN REQUEST ORDER: {index, account, chat_id,
+    ok, state} or {index, account, ok: false, error, detail} —
+    one item's failure never fails the others. Every attempt is
+    recorded in the jobs ledger."""
+    items = items or []
+    results = await _run_batch(items[:MAX_BATCH_ITEMS],
+                               _batch_send_one)
+    for i in range(MAX_BATCH_ITEMS, len(items)):
+        results.append({
+            "index": i, "ok": False, "error": "BatchTooLarge",
+            "detail": f"over the {MAX_BATCH_ITEMS}-item per-call "
+                      "cap; not attempted"})
+    return {"count": len(results), "results": results}
+
+
+async def _state_for(label: str, chat_id: str) -> dict:
+    """get_state through the registry, with the ledger update —
+    the state source for wait_any / batch_get_state."""
+    result = await registry.get(label).get_state(chat_id)
+    _record_state(label, chat_id, result)
+    return result
+
+
+async def _wait_any(state_fn, targets: list, timeout_seconds,
+                    poll_seconds: float = WAIT_POLL_SECONDS,
+                    cap_seconds: float = MAX_WAIT_SECONDS,
+                    sleep=None, clock=None) -> dict:
+    """Poll state_fn(label, chat_id) for every target until one
+    reports state "finished" or the timeout expires. The timeout
+    is clamped to cap_seconds (cap_applied reports the clamp).
+    state_fn/sleep/clock are injectable for tests. A target whose
+    state read raises is carried as state "unknown" — it can never
+    be the finisher, and it never breaks the wait."""
+    import time as _time
+
+    sleep = sleep or asyncio.sleep
+    clock = clock or _time.monotonic
+    requested = max(0.0, float(timeout_seconds))
+    effective = min(requested, float(cap_seconds))
+    started = clock()
+    deadline = started + effective
+    states: list[dict] = []
+    while True:
+        states = []
+        finished = None
+        for target in targets:
+            account = target.get("account") or "default"
+            chat_id = target.get("chat_id") or ""
+            try:
+                label = sanitize_account_label(account)
+                payload = await state_fn(label, chat_id)
+                entry = {"account": label, "chat_id": chat_id,
+                         **payload}
+            except Exception as exc:  # noqa: BLE001 - isolated
+                entry = {"account": account, "chat_id": chat_id,
+                         "state": "unknown", **_err(exc)}
+            states.append(entry)
+            if finished is None and entry.get("state") == "finished":
+                finished = entry
+        waited = clock() - started
+        if finished is not None:
+            return {"finished": finished, "states": states,
+                    "timed_out": False, "waited_seconds": waited,
+                    "cap_applied": requested > effective,
+                    "effective_timeout_seconds": effective}
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return {"finished": None, "states": states,
+                    "timed_out": True, "waited_seconds": waited,
+                    "cap_applied": requested > effective,
+                    "effective_timeout_seconds": effective}
+        await sleep(min(poll_seconds, remaining))
+
+
+@mcp.tool
+async def gemini_wait_any(targets: list,
+                          timeout_seconds: float = 120) -> dict:
+    """Watch several chats (any accounts) until at least one
+    finishes generating. Polls every ~5s and returns AS SOON AS
+    one target's state is "finished": {finished: {account,
+    chat_id, ...full get_state payload incl. latest_reply},
+    states: [every target's current state], timed_out: false}.
+    On timeout: {finished: null, states, timed_out: true}.
+    Server-side cap: 600s — a larger timeout_seconds is clamped
+    (see cap_applied / effective_timeout_seconds in the result)."""
+    normalised = [t if isinstance(t, dict) else {}
+                  for t in (targets or [])]
+    if not normalised:
+        return {"error": "NoTargets",
+                "detail": "targets must be a non-empty list"}
+    return await _wait_any(_state_for, normalised, timeout_seconds)
+
+
+async def _batch_get_state_one(index: int, target) -> dict:
+    """One gemini_batch_get_state entry, failure-isolated."""
+    if not isinstance(target, dict):
+        return {"index": index, "ok": False, "error": "BadTarget",
+                "detail": "target must be an object"}
+    account = target.get("account") or "default"
+    chat_id = target.get("chat_id") or ""
+    if not chat_id:
+        return {"index": index, "account": account, "ok": False,
+                "error": "MissingField",
+                "detail": "each target needs a chat_id"}
+    try:
+        label = sanitize_account_label(account)
+        payload = await _state_for(label, chat_id)
+        return {"index": index, "account": label, "ok": True,
+                **payload}
+    except Exception as exc:  # noqa: BLE001 - isolated per target
+        return {"index": index, "account": account,
+                "chat_id": chat_id, "ok": False, **_err(exc)}
+
+
+@mcp.tool
+async def gemini_batch_get_state(targets: list) -> dict:
+    """One-call get_state snapshot for many chats: targets are
+    [{account?, chat_id}, ...]; returns {count, results} in
+    request order, each entry the full get_state payload (or an
+    isolated per-item error). Observations are written to the
+    jobs ledger like individual get_state calls."""
+    targets = targets or []
+    results = list(await asyncio.gather(
+        *(_batch_get_state_one(i, t)
+          for i, t in enumerate(targets))))
+    return {"count": len(results), "results": results}
+
+
+# ---------------------------------------------------------------------------
 # noVNC login-handover HTTP layer (same port as the MCP endpoint)
 #
 # Access is gated by MCP_TOKEN at THIS layer — via ?token=, the
