@@ -132,7 +132,13 @@ with v1 fallbacks; missing files read as `null`, an unlimited limit
 reads as the string `"max"`) — so whether a launch failure is a
 PID-budget problem (zombie Chrome processes piling up against
 `pids.max`) or a memory problem is answerable from data, whatever
-the health classification.
+the health classification. The health result (like
+`browser_status` and the per-account snapshots) also carries
+`last_crash` — `{reason, at, detail}` for the account's most
+recent page/renderer crash, or `null` — see "Page/renderer
+crash self-healing" below: an account whose page crashed is
+invalidated on the spot and reports `browser_crash` / down,
+never "up", until a relaunch succeeds.
 `gemini_retry(account, chat_id?)` re-sends the last failed send
 for a chat — but first checks the chat's visible user messages:
 if the prompt already appears there, it does NOT resend
@@ -366,6 +372,55 @@ launch that succeeds after a retry is flagged
 strict cap's `browser_capacity_reached` refusal and all other
 launch errors are NOT retried: they are clean answers, not
 transient resource pressure.
+
+### Page/renderer crash self-healing
+
+A Chrome **renderer** can die while the browser process stays
+alive — under this container's PID pressure it is a when, not an
+if (live incident 2026-12-08, account hataritu70: every call
+failed with `TargetClosedError` / `Locator.count: Page crashed`
+while `browser_status` kept reporting the account "up" with its
+chats registered; only a manual `browser_recover` cured it). The
+driver now heals itself:
+
+- **Detection.** Any driver operation that raises a page-crash
+  signature — Playwright's `TargetClosedError`, or error text
+  containing `Page crashed`, `Target closed`, `Session closed`,
+  or `... has been closed` — marks the driver crashed. So do the
+  `page.on("crash")` event and a context `close` that the driver
+  did not initiate (wired on every page/context at launch). The
+  transient "Execution context was destroyed" navigation race is
+  deliberately NOT a crash signature.
+- **Invalidation.** A crashed driver tears the corpse down
+  best-effort (context/Playwright close errors are swallowed —
+  invalidation never raises), drops its chat registrations, and
+  records the crash as `last_crash` (`{reason, at, detail}`),
+  surfaced by `browser_status`, per-account snapshots, and
+  `gemini_health`. It also flags its next launch to run the
+  zombie sweep first, since a crashed renderer can leave the
+  browser process holding PIDs. From the invalidation on, the
+  account reports **down** (health: `browser_crash`) — never
+  "up" — until a relaunch succeeds.
+- **Relaunch.** The *next* call for the account launches fresh
+  through the normal `start()` path — registry launch lock,
+  strict browser cap, backoff, and zombie sweep all apply
+  unchanged. Because the crashed driver closed first, its own
+  relaunch never counts as an extra browser toward the cap.
+- **The hitting call still fails.** The operation that trips
+  over the crash returns `error_kind: "browser_crash"` as
+  before; it is never silently re-executed (a send is not
+  re-posted on a guess — the send idempotency guard and
+  `gemini_retry` own that decision). Healing is lazy by design:
+  invalidation is immediate, relaunch happens on the next call.
+- **Watcher composition.** A watcher poll whose state pass hits
+  a crashed page invalidates the driver inside the pass; the
+  poll classifies as a `browser_crash` skip (the chat stays
+  watched, no failure is counted toward the drop bound), and
+  the next tick's pass relaunches and resumes polling.
+- **Login handover exception.** During the noVNC handover a
+  crash is recorded (`last_crash`) but nothing is torn down —
+  the headed browser belongs to the user's session, and the
+  handover's own lifecycle (with its sweep-and-retry) owns it.
 
 ### Models, limits, batch, agents
 
