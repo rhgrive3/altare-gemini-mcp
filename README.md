@@ -77,7 +77,9 @@ On an existing chat, `gemini_get_state` (and `gemini_switch_chat`)
 waits for the conversation to finish rendering before reporting —
 if the first reply extraction comes back empty it retries for up
 to ~12s, so a just-opened chat no longer reads as a false
-"finished, 0 replies".
+"finished, 0 replies". `gemini_list_chats` likewise waits out the
+sidebar render and reads the conversation links (`/app/<id>`
+anchors) document-wide, instead of scraping a `nav` locator once.
 
 `browser_status()` keeps its historical shape — the top-level fields
 describe the **default** account — and adds an `accounts` map with a

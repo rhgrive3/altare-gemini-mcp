@@ -65,8 +65,6 @@ SEL_STOP_BUTTON = 'button[aria-label*="Stop"], button[aria-label*="停止"]'
 SEL_MODEL_PICKER = 'button[aria-label*="model"], [data-test-id="bard-mode-menu-button"]'
 # "New chat" entry in the side navigation. UNVERIFIED
 SEL_NEW_CHAT = 'a[aria-label*="New chat"], button[aria-label*="New chat"]'
-# Side-nav chat list entries (links to /app/<id>). UNVERIFIED
-SEL_CHAT_LIST_LINKS = 'nav a[href*="/app/"]'
 # Response containers. get_state() extracts replies with _RESPONSES_JS
 # (top-level <model-response> elements preferred, nested matches
 # dropped) rather than a bare locator over this union, which
@@ -560,6 +558,31 @@ _RESPONSES_JS = """() => {
 # waits (it legitimately has no replies yet).
 RESPONSES_WAIT_TIMEOUT = 12.0
 RESPONSES_WAIT_INTERVAL = 1.5
+
+
+# JS used by list_chats(): every anchor pointing at a chat
+# (/app/<id>) anywhere in the document, as {href, title} pairs in
+# DOM order. The previous implementation scraped the locator
+# 'nav a[href*="/app/"]' once, immediately after goto — it found
+# nothing on the live logged-in UI (the sidebar conversation links
+# are not reliably under a <nav>, and the sidebar itself renders
+# asynchronously). Document-wide JS extraction is the pattern that
+# works for replies (_RESPONSES_JS); id parsing, title cleanup and
+# dedupe happen in Python (_chats_from_anchors) so they are
+# fixture-testable. textContent is the title fallback for anchors
+# whose sidebar is collapsed (innerText reads empty when the
+# element is not rendered). Read-only: nothing is clicked.
+_CHAT_LIST_JS = """() => {
+  const out = [];
+  for (const a of document.querySelectorAll('a[href*="/app/"]')) {
+    out.push({
+      href: a.getAttribute('href') || '',
+      title: ((a.innerText || '') + '').trim()
+             || ((a.textContent || '') + '').trim(),
+    });
+  }
+  return out;
+}"""
 
 
 # JS used by the auto-approve scan (_auto_approve_pass): gather
@@ -2173,19 +2196,66 @@ class GeminiDriver:
             return {"chat_id": None, "url": page.url,
                     "note": "chat_id is assigned by Gemini after first send"}
 
+    @staticmethod
+    def _chats_from_anchors(anchors) -> list[dict]:
+        """Shape raw {href, title} anchor facts into the chat list:
+        keep anchors whose href carries a chat id (CHAT_URL_RE),
+        collapse title whitespace, dedupe by chat id (first in DOM
+        order wins — the sidebar lists most-recent first). An
+        untitled chat keeps an empty title; it is still a chat.
+        Pure — fixture-tested."""
+        chats: list[dict] = []
+        seen: set[str] = set()
+        for anchor in anchors or []:
+            if not isinstance(anchor, dict):
+                continue
+            m = CHAT_URL_RE.search(anchor.get("href") or "")
+            if not m:
+                continue
+            chat_id = m.group(1)
+            if chat_id in seen:
+                continue
+            seen.add(chat_id)
+            title = " ".join((anchor.get("title") or "").split())
+            chats.append({"chat_id": chat_id, "title": title})
+        return chats
+
+    async def _extract_chat_list_once(self, page: Page) -> list[dict]:
+        """One chat-list extraction pass; a JS failure reads as an
+        empty sidebar, never as a crash."""
+        try:
+            anchors = await page.evaluate(_CHAT_LIST_JS)
+        except Exception:  # noqa: BLE001 - report empty, not a crash
+            return []
+        return self._chats_from_anchors(anchors)
+
+    async def _extract_chat_list_patient(
+            self, page: Page) -> tuple[list[dict], int]:
+        """Extract the sidebar chat list, waiting out the sidebar
+        render. Returns (chats, extraction_attempts). The sidebar
+        renders asynchronously after navigation — and may start
+        collapsed — so an empty first pass polls on the same window
+        as reply extraction (RESPONSES_WAIT_*) until a chat appears
+        or the window passes. An empty list after the full wait is
+        a truthful result (an account with no chats yet)."""
+        chats = await self._extract_chat_list_once(page)
+        attempts = 1
+        if chats:
+            return chats, attempts
+        deadline = time.monotonic() + RESPONSES_WAIT_TIMEOUT
+        while time.monotonic() < deadline:
+            await asyncio.sleep(RESPONSES_WAIT_INTERVAL)
+            chats = await self._extract_chat_list_once(page)
+            attempts += 1
+            if chats:
+                break
+        return chats, attempts
+
     async def list_chats(self) -> dict:
         page = await self._any_page()
         await page.goto(GEMINI_APP, wait_until="domcontentloaded",
                         timeout=60_000)
-        links = page.locator(SEL_CHAT_LIST_LINKS)  # UNVERIFIED
-        chats = []
-        for i in range(await links.count()):
-            href = await links.nth(i).get_attribute("href") or ""
-            m = CHAT_URL_RE.search(href)
-            if not m:
-                continue
-            title = (await links.nth(i).inner_text()).strip()
-            chats.append({"chat_id": m.group(1), "title": title})
+        chats, _attempts = await self._extract_chat_list_patient(page)
         return {"chats": chats,
                 "open_chat_ids": sorted(self._chats.keys())}
 
