@@ -736,6 +736,39 @@ async def gemini_retry(account: str = "default",
 
 
 # ---------------------------------------------------------------------------
+# Models + limits (feature 6)
+# ---------------------------------------------------------------------------
+
+@mcp.tool
+async def gemini_get_models(account: str = "default") -> dict:
+    """Open the model picker on one account's new-chat view and
+    report what it shows: {models: [{label, selected}], selected,
+    task_toggle: {present, selected}, logged_in}. Launches the
+    account's browser if needed. An unopenable picker returns an
+    empty model list with a note — labels are never invented."""
+    try:
+        label = sanitize_account_label(account)
+        result = await registry.get(label).get_models()
+        return {"account": label, **result}
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+
+
+@mcp.tool
+async def gemini_get_limits(account: str = "default") -> dict:
+    """Report whatever usage-limit info one account's UI actually
+    displays: {usage_limit_text, reset_time_text} — the UI's own
+    lines from the app page and the model-picker menu, or null for
+    each field the UI does not show. Numbers are never invented."""
+    try:
+        label = sanitize_account_label(account)
+        result = await registry.get(label).get_limits()
+        return {"account": label, **result}
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+
+
+# ---------------------------------------------------------------------------
 # noVNC login-handover HTTP layer (same port as the MCP endpoint)
 #
 # Access is gated by MCP_TOKEN at THIS layer — via ?token=, the

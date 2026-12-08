@@ -352,6 +352,46 @@ _RESPONSES_JS = """() => {
 }"""
 
 
+# JS used by get_models(): the entries of the OPEN model-picker
+# menu. Looks inside menu/listbox containers for item-ish elements
+# and reports each visible item's label plus whether it carries a
+# selected marker (aria-checked / aria-selected / a `selected`
+# class). Falls back to item-role elements anywhere when no menu
+# container matches. Returns [] when no menu is open — the caller
+# reports an empty model list rather than inventing labels.
+_MODELS_JS = """() => {
+  const isVisible = (el) => {
+    const r = el.getBoundingClientRect();
+    if (!r || r.width === 0 || r.height === 0) return false;
+    const s = window.getComputedStyle(el);
+    return s.display !== 'none' && s.visibility !== 'hidden';
+  };
+  const itemSel = '[role="menuitem"], [role="option"], ' +
+                  '[role="menuitemradio"], mat-list-item, ' +
+                  '[class*="menu-item"]';
+  let scopes = Array.from(document.querySelectorAll(
+    '[role="menu"], [role="listbox"], .mat-mdc-menu-panel'));
+  if (!scopes.length) scopes = [document.body];
+  const items = [];
+  const seen = new Set();
+  for (const scope of scopes) {
+    for (const el of scope.querySelectorAll(itemSel)) {
+      if (!isVisible(el)) continue;
+      const text = ((el.innerText || '') + '').trim()
+        .replace(/\\s+/g, ' ');
+      if (!text || text.length > 80 || seen.has(text)) continue;
+      seen.add(text);
+      const selected =
+        el.getAttribute('aria-checked') === 'true' ||
+        el.getAttribute('aria-selected') === 'true' ||
+        (el.getAttribute('class') || '').includes('selected');
+      items.push({label: text, selected});
+    }
+  }
+  return items;
+}"""
+
+
 # JS used by set_task_mode(): find the Chat/Task toggle pill by its
 # exact visible text. The signed-in UI renders the toggle under the
 # composer as pill labels that are NOT <button> elements, so this
@@ -1277,6 +1317,115 @@ class GeminiDriver:
             return await page.evaluate(_USER_MESSAGES_JS)
         except Exception:  # noqa: BLE001 - no evidence
             return []
+
+    # -- models + limits ---------------------------------------------------
+
+    async def get_models(self) -> dict:
+        """Open the model picker on the new-chat view and read what
+        it actually offers: the visible model labels, which one is
+        selected, and whether the Chat/Task toggle is present there
+        (and its current selection). Launches the browser and
+        navigates to the app page — this is an inspection op,
+        unlike gemini_health. Picker/menu structure is UNVERIFIED:
+        an unopenable picker yields an empty model list plus a
+        note, never invented labels."""
+        await self.start()
+        page = await self._any_page()
+        await page.goto(GEMINI_APP, wait_until="domcontentloaded",
+                        timeout=60_000)
+        models: list[dict] = []
+        note = None
+        picker = page.locator(SEL_MODEL_PICKER)  # UNVERIFIED
+        if await picker.count() == 0:
+            note = "model picker not found (UNVERIFIED selector)"
+        else:
+            try:
+                await picker.first.click()
+                await page.wait_for_timeout(800)
+                models = await page.evaluate(_MODELS_JS)
+                await page.keyboard.press("Escape")
+            except Exception as exc:  # noqa: BLE001 - reported
+                note = f"model picker did not open/read: {exc!r}"
+        sigs = {label: await self._toggle_signature(page, label)
+                for label in ("Chat", "Task")}
+        toggle_present = all(sig is not None for sig in sigs.values())
+        selected = next((m["label"] for m in models
+                         if m.get("selected")), None)
+        return {"models": models, "selected": selected,
+                "task_toggle": {
+                    "present": toggle_present,
+                    "selected": (self._selected_label(sigs)
+                                 if toggle_present else None)},
+                "logged_in": await self._detect_login(page),
+                "note": note}
+
+    @staticmethod
+    def _extract_limit_info(text: str) -> dict:
+        """Pull limit facts out of visible page text: the first
+        usage-limit line (USAGE_LIMIT_MARKERS) and the first reset
+        line (mentions reset/リセット AND a when — a digit, or
+        tomorrow/明日）. Returns the UI's own lines verbatim;
+        fields are None when the UI shows nothing. Pure —
+        fixture-tested; numbers are never invented."""
+        usage_limit_text = None
+        reset_time_text = None
+        for raw in (text or "").splitlines():
+            line = " ".join(raw.split())
+            if not line or len(line) > 300:
+                continue
+            lowered = line.lower()
+            if usage_limit_text is None and any(
+                    marker in lowered
+                    for marker in USAGE_LIMIT_MARKERS):
+                usage_limit_text = line
+            if reset_time_text is None and (
+                    "reset" in lowered or "リセット" in line) and (
+                    any(ch.isdigit() for ch in line)
+                    or "tomorrow" in lowered or "明日" in line):
+                reset_time_text = line
+            if usage_limit_text and reset_time_text:
+                break
+        return {"usage_limit_text": usage_limit_text,
+                "reset_time_text": reset_time_text}
+
+    async def get_limits(self) -> dict:
+        """Whatever limit info the UI actually shows, gathered from
+        the app page's visible text AND the model-picker menu's
+        (Gemini surfaces quota text there). Fields are null when
+        neither displays anything — see _extract_limit_info."""
+        await self.start()
+        page = await self._any_page()
+        if "gemini.google.com" not in (page.url or ""):
+            await page.goto(GEMINI_APP, wait_until="domcontentloaded",
+                            timeout=60_000)
+        texts: list[str] = []
+        try:
+            texts.append(await page.evaluate(
+                "() => (document.body && document.body.innerText) "
+                "|| ''"))
+        except Exception:  # noqa: BLE001 - menu text may still work
+            pass
+        picker = page.locator(SEL_MODEL_PICKER)  # UNVERIFIED
+        try:
+            if await picker.count() > 0:
+                await picker.first.click()
+                await page.wait_for_timeout(600)
+                texts.append(await page.evaluate(
+                    "() => (document.body && document.body.innerText) "
+                    "|| ''"))
+                await page.keyboard.press("Escape")
+        except Exception:  # noqa: BLE001 - page text already gathered
+            pass
+        info: dict = {"usage_limit_text": None,
+                      "reset_time_text": None}
+        for text in texts:
+            found = self._extract_limit_info(text)
+            for key, value in found.items():
+                if info[key] is None and value is not None:
+                    info[key] = value
+        return {**info,
+                "logged_in": await self._detect_login(page),
+                "source": "app page + model picker menu visible text"}
 
     # -- helpers -----------------------------------------------------------
 
