@@ -24,3 +24,31 @@ def test_local_imports_are_copied():
     )
     missing = [n for n in sorted(local_modules) if f"{n}.py" not in copy_lines]
     assert not missing, f"local modules missing from Dockerfile COPY: {missing}"
+
+
+def test_slim_base_image():
+    """Guard: the image must stay on the slim Python base.
+
+    Regression test for the 2026-12-09 redeploy failures: the fat
+    Playwright base image produced a ~1.3 GB image whose layers
+    repeatedly failed to download on Altare ("couldn't download
+    layer 9"). The Dockerfile must not reference the Playwright base
+    image again, and must explicitly install what that base used to
+    provide silently (system Chrome + CJK fonts)."""
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    from_lines = [
+        line.strip()
+        for line in dockerfile.splitlines()
+        if line.strip().upper().startswith("FROM ")
+    ]
+    assert from_lines, "Dockerfile has no FROM line"
+    for line in from_lines:
+        assert "playwright" not in line.lower(), (
+            f"fat Playwright base image is back: {line}")
+    assert "mcr.microsoft.com/playwright" not in dockerfile
+    assert any("python:" in line and "slim" in line for line in from_lines), (
+        f"expected a slim python base, got: {from_lines}")
+    assert "google-chrome-stable" in dockerfile, (
+        "system Google Chrome (channel=\"chrome\") is not installed")
+    assert "fonts-noto-cjk" in dockerfile, (
+        "CJK fonts missing — Chrome would render Japanese UI as tofu")

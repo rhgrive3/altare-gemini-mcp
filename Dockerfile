@@ -4,15 +4,30 @@
 # Push to GHCR/Docker Hub, then create an Altare "Docker App" pointing at
 # the image, with:
 #   Port        = 8000 (or whatever PORT you set)
-#   Data folder = /data        (holds the Playwright profile — REQUIRED,
+#   Data folder = /data        (holds the browser profile — REQUIRED,
 #                               everything outside it is wiped on redeploy)
 #   Variables   = MCP_TOKEN, PROFILE_DIR=/data/profile
 #
-# The Playwright base image ships Chromium + all system libraries, which is
-# much more reliable than installing them on python:slim by hand. It is
-# large (~1.5-2 GB unpacked) — fine on the free disk, but keep the app layer
-# thin.
-FROM mcr.microsoft.com/playwright/python:v1.65.3-jammy
+# Slim base (python:3.12-slim-bookworm), NOT the Playwright base image:
+# the fat base made a ~1.3 GB image whose 817 MB base layer and 222 MB
+# Chrome layer repeatedly failed to download on Altare's redeploy pull
+# ("couldn't download layer 9", HTTP/2 stream reset — two installs
+# failed while the previous digest kept serving). Nothing from the fat
+# base is actually needed: the Playwright Python wheel bundles its own
+# driver, and production always launches channel="chrome" (the system
+# Google Chrome installed below) — there is NO `playwright install`
+# step and NO bundled Chromium in this image. Consequence: the
+# BROWSER_CHANNEL=chromium fallback no longer exists; if BROWSER_CHANNEL
+# is set to anything but chrome the launch will fail, by design.
+# Everything the fat base silently provided is installed explicitly
+# below: Chrome's libraries arrive via google-chrome-stable's own
+# Depends, Xvnc via tigervnc-standalone-server, and fonts/tzdata/
+# ca-certificates are named in the apt layer. (The Python sources were
+# audited for shell-outs: the only external command is Xvnc — the
+# zombie sweep reads /proc + os.kill, disk tools are shutil/os, the
+# core guard is the resource module — so no procps/coreutils extras
+# are required.)
+FROM python:3.12-slim-bookworm
 
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
@@ -45,10 +60,16 @@ RUN pip install -r requirements.txt
 # tzdata, whose postinst otherwise prompts for a geographic area on
 # stdin and hangs the build forever (observed: two builds stalled
 # ~50 min there).
+# fonts-noto-cjk + fonts-liberation replace the font set the fat
+# Playwright base used to provide: without them Chrome renders CJK
+# (the Gemini UI is Japanese for these accounts) and Latin text as
+# tofu boxes in screenshots and the VNC handover.
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC \
         apt-get install -y --no-install-recommends \
         tigervnc-standalone-server \
+        fonts-noto-cjk fonts-liberation \
+        tzdata ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 # Real Google Chrome (stable), from Google's official apt repo.
@@ -56,10 +77,10 @@ RUN apt-get update \
 # or app may not be secure" — the user hit exactly that block in the
 # VNC login screen), so gemini_driver launches channel="chrome" for
 # BOTH the headed handover and the headless driver: one profile dir
-# must never be shared between Chrome and Chromium. The bundled
-# Chromium stays in the image as the BROWSER_CHANNEL=chromium
-# fallback. Chrome's library dependencies overlap the Playwright
-# base's Chromium set almost entirely.
+# must never be shared between two different browser builds. There is
+# no bundled Chromium in this slim image (see the header), so Chrome
+# is the only browser — google-chrome-stable's Depends pull every
+# library it needs (libnss3, libgbm, libasound, cups, drm, xkb…).
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive \
         apt-get install -y --no-install-recommends \
