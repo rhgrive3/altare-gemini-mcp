@@ -49,6 +49,28 @@ RUN apt-get update \
         tigervnc-standalone-server \
     && rm -rf /var/lib/apt/lists/*
 
+# Real Google Chrome (stable), from Google's official apt repo.
+# Google sign-in refuses Playwright's bundled Chromium ("this browser
+# or app may not be secure" — the user hit exactly that block in the
+# VNC login screen), so gemini_driver launches channel="chrome" for
+# BOTH the headed handover and the headless driver: one profile dir
+# must never be shared between Chrome and Chromium. The bundled
+# Chromium stays in the image as the BROWSER_CHANNEL=chromium
+# fallback. Chrome's library dependencies overlap the Playwright
+# base's Chromium set almost entirely.
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive \
+        apt-get install -y --no-install-recommends \
+        wget gnupg ca-certificates \
+    && wget -q -O - https://dl.google.com/linux/linux_signing_key.pub \
+        | gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg \
+    && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" \
+        > /etc/apt/sources.list.d/google-chrome.list \
+    && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive \
+        apt-get install -y --no-install-recommends google-chrome-stable \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY server.py gemini_driver.py ./
 COPY novnc/ /opt/novnc/
 

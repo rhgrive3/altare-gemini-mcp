@@ -213,9 +213,22 @@ class GeminiDriver:
     # the tool result alone.
     VNC_LOG_PATH = "/tmp/xvnc-100.log"
 
-    def __init__(self, profile_dir: str, headless: bool = True) -> None:
+    def __init__(self, profile_dir: str, headless: bool = True,
+                 browser_channel: str | None = None) -> None:
         self.profile_dir = profile_dir
         self.headless = headless  # base mode (env HEADLESS)
+        # Browser binary: real Google Chrome by default. Google's
+        # sign-in refuses Playwright's bundled Chromium ("this browser
+        # or app may not be secure"), so the Dockerfile installs
+        # google-chrome-stable and the context launches it via
+        # channel="chrome". BROWSER_CHANNEL overrides the constructor
+        # argument; the value "chromium" (or empty) means the bundled
+        # Chromium with no channel — for environments without Chrome.
+        # The SAME binary serves headed and headless launches:
+        # Chrome and Chromium must never share one profile dir.
+        if browser_channel is None:
+            browser_channel = os.environ.get("BROWSER_CHANNEL", "chrome")
+        self.browser_channel = browser_channel
         self._pw: Playwright | None = None
         self._ctx: BrowserContext | None = None
         self._chats: dict[str, ChatSession] = {}
@@ -242,12 +255,19 @@ class GeminiDriver:
             "--no-sandbox",  # containers on Altare run without userns
             "--disable-dev-shm-usage",  # /dev/shm is tiny in containers
             "--disable-gpu",
+            # Anti-automation-fingerprint: Google sign-in is the whole
+            # point of the handover, and it blocks browsers that smell
+            # automated. Together with channel="chrome" below and the
+            # ignore_default_args drop of --enable-automation, this
+            # removes the standard automation tells (the
+            # AutomationControlled blink feature / navigator.webdriver).
+            "--disable-blink-features=AutomationControlled",
         ]
         if headless:
             viewport = {"width": self.BASE_VIEWPORT_WIDTH,
                         "height": self.BASE_VIEWPORT_HEIGHT}
         else:
-            # Headed Chromium needs the Xvnc display started by
+            # Headed launch needs the Xvnc display started by
             # login_start(); pass it explicitly so it does not depend
             # on this process's inherited environment.
             launch_kwargs["env"] = {
@@ -270,11 +290,18 @@ class GeminiDriver:
             ]
             viewport = {"width": self.VNC_WIDTH,
                         "height": self.VNC_HEIGHT}
+        ctx_kwargs: dict = {}
+        if self.browser_channel and self.browser_channel != "chromium":
+            ctx_kwargs["channel"] = self.browser_channel
         self._ctx = await self._pw.chromium.launch_persistent_context(
             self.profile_dir,
             headless=headless,
             args=args,
             viewport=viewport,
+            # --enable-automation is a Playwright default arg and one
+            # of the fingerprints Google sign-in screens for; drop it.
+            ignore_default_args=["--enable-automation"],
+            **ctx_kwargs,
             **launch_kwargs,
         )
 
