@@ -163,6 +163,11 @@ USAGE_LIMIT_MARKERS = (
 #     (accounts.google.com), any page showing a password/OTP
 #     input, payment/purchase wording, Google-account consent
 #     wording, destructive wording. When in doubt: no click.
+#   - ACTION WHITELIST: a dialog that describes a specific
+#     action (not just a generic ask) must name a whitelisted
+#     action (ACTION_WORDS_JP / ACTION_WORDS_EN) in its text, or
+#     it too surfaces as pending_dialog
+#     (reason "action_not_whitelisted").
 # The container selectors are UNVERIFIED against the live DOM
 # (the approval-card markup has not been calibrated yet); the
 # classifier + cue requirement are the real gate, and a scan that
@@ -182,6 +187,82 @@ APPROVAL_REQUEST_CUES = (
     "allow", "permission", "approve", "approval", "confirm",
     "would you like", "?", "？",
 )
+# Action whitelist — a second layer over the dialog's own
+# description of WHAT is about to happen. A dialog that
+# describes a specific action must name at least one whitelisted
+# action word, or it is NOT clicked: it surfaces as
+# pending_dialog with reason "action_not_whitelisted". A dialog
+# that is only a generic permission ask ("許可しますか？",
+# "Allow this?") describes no specific action and stays
+# approve-eligible as before. "Describes a specific action" is
+# measured by RESIDUE (see _dialog_residue): what remains of the
+# text after permission-ask scaffolding (cue phrases, approve
+# labels, filler words, particles) is stripped — "メールを送信
+# しますか" leaves "メール送信" (specific), "許可しますか？"
+# leaves nothing (generic). Matched words are recorded in the
+# approvals log entry (matched_actions), in order of
+# appearance.
+# JP words match as substrings (Japanese has no word boundaries
+# to respect). EN words match case-insensitively on word
+# boundaries — "test" must not fire inside "latest", "read"
+# inside "already", "get" inside "target", "PR" inside
+# "practical". 読む/読み取り are separate entries (neither is a
+# substring of the other).
+ACTION_WORDS_JP = (
+    "マージ", "テスト", "プッシュ", "同期", "レビュー", "返信",
+    "解決", "確認", "分析", "取得", "読む", "読み取り", "検索",
+    "表示", "一覧", "実行", "ビルド", "コンパイル", "作成", "生成",
+    "編集", "更新", "コミット", "ブランチ", "チェックアウト",
+    "クローン", "フェッチ", "プル",
+)
+ACTION_WORDS_EN = (
+    "merge", "test", "push", "sync", "review", "reply", "resolve",
+    "confirm", "PR", "CI", "analyze", "get", "fetch", "read",
+    "search", "list", "view", "run", "build", "compile", "create",
+    "edit", "update", "commit", "branch", "checkout", "clone",
+    "pull",
+)
+_ACTION_WORD_EN_RE = re.compile(
+    r"\b(?:" + "|".join(
+        re.escape(word) for word in ACTION_WORDS_EN) + r")\b",
+    re.IGNORECASE)
+# Matched EN words are recorded in their canonical whitelist
+# spelling ("pr" in the text records as "PR").
+_ACTION_EN_CANONICAL = {word.casefold(): word
+                        for word in ACTION_WORDS_EN}
+# 送信 / send is a CONDITIONAL whitelist entry: sending a chat
+# message, an instruction, or a prompt is fine, but sending
+# anything else (mail, external posts) stays unlisted. It counts
+# only when the same dialog text also carries a context word,
+# and is recorded as "送信+<context>" / "send+<context>".
+SEND_CONTEXT_WORDS_JP = ("チャット", "指示", "プロンプト")
+SEND_CONTEXT_WORDS_EN = ("chat", "instruction", "prompt")
+_SEND_EN_RE = re.compile(r"\bsend\b", re.IGNORECASE)
+_SEND_CONTEXT_EN_RE = re.compile(
+    r"\b(?:" + "|".join(SEND_CONTEXT_WORDS_EN) + r")\b",
+    re.IGNORECASE)
+# Residue at/above this length (chars) means the dialog
+# describes something specific (see _dialog_residue).
+SPECIFIC_ACTION_MIN_RESIDUE_CHARS = 3
+# Filler that carries no action content, stripped by
+# _dialog_residue on top of the cue phrases / approve labels:
+# JP deictic phrases, and EN function/scaffolding words (matched
+# per token). "gemini" is the asker, not an action; "proceed" /
+# "continue" are the ask, not the action.
+_GENERIC_FILLER_JP = (
+    "この操作", "その操作", "このアクション", "そのアクション",
+    "操作", "アクション",
+)
+_GENERIC_WORDS_EN = frozenset({
+    "the", "a", "an", "to", "of", "for", "with", "on", "in",
+    "at", "by", "from", "it", "this", "that", "you", "i", "we",
+    "he", "she", "they", "me", "him", "them", "us", "your",
+    "my", "his", "her", "their", "our", "do", "does", "did",
+    "want", "wants", "would", "may", "can", "could", "should",
+    "will", "shall", "is", "are", "was", "were", "be", "been",
+    "if", "so", "just", "really", "now", "ok", "okay", "gemini",
+    "proceed", "continue", "action", "operation", "step",
+})
 # Payment/purchase wording — never auto-approved (spec list:
 # 購入, 支払い, Pay, Buy, ¥, $, checkout). The symbol/Japanese
 # markers are plain substrings; the English words are matched on
@@ -2329,11 +2410,95 @@ class GeminiDriver:
     # -- auto-approval of in-app approval prompts ---------------------
 
     @staticmethod
+    def _match_actions(text: str) -> list[str]:
+        """Whitelist action words named in a dialog text, in
+        order of appearance (duplicates dropped). JP words match
+        as substrings; EN words match case-insensitively on word
+        boundaries and are recorded in canonical whitelist
+        spelling. The conditional 送信/send entry counts only
+        with a context word (チャット/指示/プロンプト, chat /
+        instruction / prompt) in the same text and is recorded
+        as "送信+<context>" / "send+<context>" (first context
+        word by position). Pure — fixture-tested."""
+        if not text:
+            return []
+        hits: list[tuple[int, str]] = []
+        for word in ACTION_WORDS_JP:
+            idx = text.find(word)
+            if idx >= 0:
+                hits.append((idx, word))
+        for match in _ACTION_WORD_EN_RE.finditer(text):
+            hits.append((match.start(), _ACTION_EN_CANONICAL[
+                match.group(0).casefold()]))
+        # Conditional 送信 / send (+ context word).
+        send_form: str | None = None
+        send_idx = text.find("送信")
+        if send_idx >= 0:
+            send_form = "送信"
+        else:
+            send_match = _SEND_EN_RE.search(text)
+            if send_match:
+                send_form, send_idx = "send", send_match.start()
+        if send_form is not None:
+            contexts: list[tuple[int, str]] = []
+            for word in SEND_CONTEXT_WORDS_JP:
+                idx = text.find(word)
+                if idx >= 0:
+                    contexts.append((idx, word))
+            for match in _SEND_CONTEXT_EN_RE.finditer(text):
+                contexts.append((match.start(), match.group(0)
+                                 .lower()))
+            if contexts:
+                contexts.sort(key=lambda hit: hit[0])
+                hits.append((send_idx,
+                             f"{send_form}+{contexts[0][1]}"))
+        hits.sort(key=lambda hit: hit[0])
+        matched: list[str] = []
+        for _, word in hits:
+            if word not in matched:
+                matched.append(word)
+        return matched
+
+    @staticmethod
+    def _dialog_residue(text: str) -> str:
+        """What remains of a dialog text after permission-ask
+        scaffolding is stripped: cue phrases, approve-button
+        labels, JP filler phrases and particles, EN filler words.
+        The residue is the dialog's actual content — see
+        _describes_specific_action. Pure — fixture-tested."""
+        residue = (text or "").lower()
+        phrases = sorted(
+            list(APPROVAL_REQUEST_CUES)
+            + list(APPROVE_BUTTON_TEXTS)
+            + list(_GENERIC_FILLER_JP),
+            key=len, reverse=True)
+        for phrase in phrases:
+            residue = residue.replace(phrase.lower(), " ")
+        for char in "はがをにへとのでもや、。・「」『』":
+            residue = residue.replace(char, " ")
+        tokens = [token for token in re.split(
+            r"[^0-9a-z\u3040-\u30ff\u4e00-\u9fff]+", residue)
+            if token and token not in _GENERIC_WORDS_EN]
+        return "".join(tokens)
+
+    @classmethod
+    def _describes_specific_action(cls, text: str) -> bool:
+        """True when the dialog describes a specific action
+        rather than being a generic permission ask: its residue
+        (see _dialog_residue) is at least
+        SPECIFIC_ACTION_MIN_RESIDUE_CHARS long. "メールを送信
+        しますか" -> residue "メール送信" (specific);
+        "許可しますか？" -> residue "" (generic)."""
+        return len(cls._dialog_residue(text)) \
+            >= SPECIFIC_ACTION_MIN_RESIDUE_CHARS
+
+    @staticmethod
     def _classify_dialog(facts: dict | None) -> dict:
         """Map _DIALOGS_JS facts (+ the page URL) to a decision:
         {"decision": "approve"|"blocked"|"none", "reason",
         "button_text", "dialog_text", "container_index",
-        "button_index"}. Pure — fixture-tested.
+        "button_index", "matched_actions"}. Pure —
+        fixture-tested.
 
         Precedence is safety-first: an auth page beats everything;
         a visible password/OTP input beats everything else; then
@@ -2344,10 +2509,17 @@ class GeminiDriver:
         a permission/confirmation request (APPROVAL_REQUEST_CUES)
         and one of its buttons must EXACTLY match an
         APPROVE_BUTTON_TEXTS entry (whitespace-normalised,
-        case-insensitive for Latin)."""
+        case-insensitive for Latin). Finally the ACTION WHITELIST
+        gates the candidate: a dialog describing a specific action
+        (see _describes_specific_action) whose text names no
+        whitelisted action (_match_actions) is blocked with
+        reason "action_not_whitelisted"; a generic ask needs no
+        action word. Approved decisions carry the matched action
+        words for the approvals log."""
         none = {"decision": "none", "reason": None,
                 "button_text": None, "dialog_text": None,
-                "container_index": None, "button_index": None}
+                "container_index": None, "button_index": None,
+                "matched_actions": []}
         if not facts:
             return none
         url = str(facts.get("url") or "")
@@ -2391,11 +2563,20 @@ class GeminiDriver:
                     str(button.get("text") or "").split())
                 if btext and btext.casefold() in \
                         _APPROVE_BUTTON_SET:
+                    matched = GeminiDriver._match_actions(text)
+                    if not matched and GeminiDriver \
+                            ._describes_specific_action(text):
+                        return {
+                            **none, "decision": "blocked",
+                            "reason": "action_not_whitelisted",
+                            "button_text": btext,
+                            "dialog_text": text[:300]}
                     first_approve = {
                         **none, "decision": "approve",
                         "button_text": btext,
                         "dialog_text": text[:300],
-                        "container_index": ci, "button_index": bi}
+                        "container_index": ci, "button_index": bi,
+                        "matched_actions": matched}
                     break
         return first_approve if first_approve is not None else none
 
@@ -2432,13 +2613,16 @@ class GeminiDriver:
                   "chat_id": chat_id,
                   "button_text": decision.get("button_text"),
                   "dialog_text": decision.get("dialog_text"),
+                  "matched_actions":
+                      decision.get("matched_actions") or [],
                   "at": time.time()}
         if self._approvals_log is not None:
             try:
                 record = self._approvals_log.record(
                     self.account_label, chat_id,
                     decision.get("button_text") or "",
-                    decision.get("dialog_text") or "")
+                    decision.get("dialog_text") or "",
+                    matched_actions=decision.get("matched_actions"))
             except Exception:  # noqa: BLE001 - the click still counts
                 pass
         self._auto_approved_pending.setdefault(chat_id, []) \

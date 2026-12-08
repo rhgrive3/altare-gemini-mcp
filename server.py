@@ -708,7 +708,10 @@ async def gemini_get_approvals(account: str = "",
                                chat_id: str = "") -> dict:
     """List auto-approved dialogs from the approvals log (newest
     first): every approval button the auto-approve mechanism has
-    clicked, as {account, chat_id, button_text, dialog_text, at}.
+    clicked, as {account, chat_id, button_text, dialog_text,
+    matched_actions, at}. matched_actions records which
+    whitelisted action words the dialog named (empty for a
+    generic ask).
 
     This is the audit trail for AUTO_APPROVE — if the driver
     clicked it, it is recorded here. Reads DISK only — it works

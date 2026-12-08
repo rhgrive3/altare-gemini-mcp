@@ -3,9 +3,10 @@
 Every time the auto-approve mechanism (see gemini_driver's
 _auto_approve_pass) clicks an approval button in the Gemini UI, one
 entry is appended here: {account, chat_id, button_text,
-dialog_text, at}. gemini_get_approvals reads this file, so the
-record of what was approved on the user's behalf is always
-auditable — and readable while every browser is down.
+dialog_text, matched_actions, at}. gemini_get_approvals reads
+this file, so the record of what was approved on the user's
+behalf is always auditable — and readable while every browser
+is down.
 
 Storage: one JSON file (env APPROVALS_FILE, default
 /data/approvals.json — under the Altare data folder, so it
@@ -87,12 +88,18 @@ class ApprovalsLog:
     # -- mutation ------------------------------------------------------
 
     def record(self, account: str | None, chat_id: str | None,
-               button_text: str, dialog_text: str) -> dict:
+               button_text: str, dialog_text: str,
+               matched_actions=None) -> dict:
         """Append one auto-approval entry and return it (the entry
-        carries its own "at" timestamp)."""
+        carries its own "at" timestamp). matched_actions is the
+        whitelist layer's record of which action words the dialog
+        named (e.g. ["push", "実行"] or ["送信+プロンプト"]) —
+        empty for a generic ask that named none."""
         entry = {"account": account, "chat_id": chat_id,
                  "button_text": _trunc(button_text, MAX_BUTTON_CHARS),
                  "dialog_text": _trunc(dialog_text, MAX_DIALOG_CHARS),
+                 "matched_actions": [str(word) for word
+                                     in (matched_actions or [])][:10],
                  "at": time.time()}
         with self._lock:
             data = self._load()
