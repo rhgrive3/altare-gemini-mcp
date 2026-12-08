@@ -508,6 +508,11 @@ async def strict_abort_checks():
 def main():
     asyncio.run(state_separation_checks())
     agent_detail_checks()
+    # The picker-absent cases below exercise the patient label
+    # read's full window; shrink it (same code path, shorter
+    # window) so the suite stays fast.
+    gemini_driver.MODEL_LABEL_WAIT_TIMEOUT = 0.3
+    gemini_driver.MODEL_LABEL_WAIT_INTERVAL = 0.05
     asyncio.run(verify_model_checks())
     asyncio.run(picker_label_checks())
     asyncio.run(strict_abort_checks())

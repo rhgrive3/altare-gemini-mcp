@@ -574,6 +574,24 @@ RESPONSES_WAIT_TIMEOUT = 12.0
 RESPONSES_WAIT_INTERVAL = 1.5
 
 
+# Selected-model label patience. The closed model picker's label
+# (picker-primary-text) renders asynchronously after navigation,
+# just like the conversation DOM above: on a WARM page the read
+# lands instantly, but on a COLD page (fresh browser launch +
+# navigate) a single immediate read finds no label and reports
+# the model unverified — while a probe seconds later finds the
+# span present and visible (verified live 2026-12-08: cold
+# gemini_get_model returned verified:false "no picker-primary-text
+# label and the menu did not open"; the same call warm verified
+# "Neon"). _read_selected_model_text therefore polls on this
+# window before concluding the label is absent; a label already
+# present costs exactly one read, and a label still absent after
+# the full wait stays honestly unverified (strict mode aborts as
+# before).
+MODEL_LABEL_WAIT_TIMEOUT = 10.0
+MODEL_LABEL_WAIT_INTERVAL = 1.5
+
+
 # JS used by list_chats(): every anchor pointing at a chat
 # (/app/<id>) anywhere in the document, as {href, title} pairs in
 # DOM order. The previous implementation scraped the locator
@@ -2729,15 +2747,40 @@ class GeminiDriver:
         except Exception:  # noqa: BLE001 - no evidence
             return []
 
-    async def _read_selected_model_text(self, page: Page) -> str | None:
-        """The selected model's name as the CLOSED picker button
-        displays it (picker-primary-text), or None when no such
-        label is on the page. Opens nothing."""
+    async def _read_selected_model_text_once(
+            self, page: Page) -> str | None:
+        """One immediate read of the selected model's name as the
+        CLOSED picker button displays it (picker-primary-text),
+        or None when no such label is on the page right now.
+        Opens nothing."""
         facts = await self._picker_text_facts(page)
         idx = self._choose_picker_candidate(facts)
         if idx is None:
             return None
         return (facts[idx].get("text") or "").strip() or None
+
+    async def _read_selected_model_text(self, page: Page) -> str | None:
+        """The selected model's name (picker-primary-text),
+        waiting out the label's render. The first read is
+        immediate — a warm page costs exactly one read. Only when
+        it finds no label do we poll, every
+        MODEL_LABEL_WAIT_INTERVAL seconds until a label appears
+        or MODEL_LABEL_WAIT_TIMEOUT elapses (see the constants:
+        on a cold page the span renders a few seconds after
+        navigation). None after the full wait is a truthful
+        result — the picker is genuinely unreadable — just no
+        longer a race artifact. Shared by get_models,
+        get_current_model and verify_model (strict mode)."""
+        text = await self._read_selected_model_text_once(page)
+        if text is not None:
+            return text
+        deadline = time.monotonic() + MODEL_LABEL_WAIT_TIMEOUT
+        while time.monotonic() < deadline:
+            await asyncio.sleep(MODEL_LABEL_WAIT_INTERVAL)
+            text = await self._read_selected_model_text_once(page)
+            if text is not None:
+                break
+        return text
 
     async def _click_model_picker(self, page: Page) -> str | None:
         """Click the model picker's closed button to open its

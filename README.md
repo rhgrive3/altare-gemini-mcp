@@ -352,7 +352,10 @@ from its Task-mode agents:
   (calibrated live 2026-12-08), so the selection — and strict
   verification — usually needs no menu open at all; the opened
   menu's checked item is the cross-check/fallback, and the menu
-  is opened by clicking that span's clickable ancestor.
+  is opened by clicking that span's clickable ancestor. The
+  label read is patient (up to ~10s): on a cold page the span
+  renders a few seconds after navigation, so an early miss
+  polls instead of reporting the model unverified.
 - **Error taxonomy** — one `error_kind` enum across results:
   `ok, usage_limit, logged_out, browser_down, browser_crash,
   disk_full, network, model_unverified, login_required, unknown`.
