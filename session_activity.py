@@ -61,6 +61,7 @@ class McpSessionActivity:
             return
         with self._lock:
             self._seen[str(session_id)] = self._clock()
+            self._had_active = True
 
     def end(self, session_id: str | None) -> None:
         """Forget a session now (explicit DELETE termination)."""
@@ -81,6 +82,8 @@ class McpSessionActivity:
         """Sessions seen within the idle window."""
         with self._lock:
             self._prune(self._clock())
+            if self._seen:
+                self._had_active = True
             return len(self._seen)
 
     def dropped_to_zero(self) -> bool:

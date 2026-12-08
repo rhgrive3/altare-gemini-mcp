@@ -2195,11 +2195,15 @@ class QueryTokenAuthMiddleware:
             if name.lower() == b"mcp-session-id":
                 request_sid = value.decode("latin-1")
                 break
-        if request_sid:
-            if scope.get("method") == "DELETE":
+        if scope.get("method") == "DELETE":
+            # Explicit termination wins: the DELETE response may
+            # still carry the session header, and it must not
+            # resurrect the session it just ended.
+            if request_sid:
                 tracker.end(request_sid)
-            else:
-                tracker.touch(request_sid)
+            return send
+        if request_sid:
+            tracker.touch(request_sid)
 
         async def send_wrapper(message):
             if message["type"] == "http.response.start":
