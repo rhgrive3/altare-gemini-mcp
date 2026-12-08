@@ -2282,7 +2282,12 @@ class GeminiDriver:
         logged_in: bool | None = None
         try:
             page = await self._any_page()
-            # Status is observational: never navigate an existing chat.
+            # Only a fresh, unregistered blank page may be initialized.
+            # Never navigate a page displaying a conversation.
+            if page.url == "about:blank" and not any(
+                    s.page is page for s in self._chats.values()):
+                await page.goto(GEMINI_APP, wait_until="domcontentloaded",
+                                timeout=30_000)
             logged_in = await self._detect_login(page)
         except Exception as exc:  # noqa: BLE001
             if is_page_crash_error(exc):
@@ -4028,7 +4033,10 @@ class GeminiDriver:
         try:
             if await loc.count() == 0:
                 return None
+            self._assert_chat_identity(page, chat_id)
             await loc.first.click(timeout=3_000)
+        except ChatUnverified:
+            raise
         except Exception:  # noqa: BLE001 - a failed click is no click
             return None
         record = {"account": self.account_label,
@@ -4068,7 +4076,9 @@ class GeminiDriver:
         scanned = False
         try:
             while True:
+                self._assert_chat_identity(page, chat_id)
                 decision, scanned = await self._scan_dialogs(page)
+                self._assert_chat_identity(page, chat_id)
                 kind = decision.get("decision")
                 if kind == "approve" and self.auto_approve \
                         and len(clicked) < MAX_AUTO_CLICKS_PER_PASS:
@@ -4095,8 +4105,11 @@ class GeminiDriver:
                         "button_labels":
                             decision.get("button_labels") or []}
                 break
+        except ChatUnverified:
+            raise
         except Exception:  # noqa: BLE001 - never break the caller
             pass
+        self._assert_chat_identity(page, chat_id)
         self._note_pending_outcome(chat_id, pending, scanned)
         return {"clicked": clicked, "pending_dialog": pending}
 
@@ -4260,7 +4273,10 @@ class GeminiDriver:
                         return {**base, "approved": False,
                                 "reason": "button_vanished",
                                 "dialog_text": text[:300]}
+                    self._assert_chat_identity(page, chat_id)
                     await loc.first.click(timeout=3_000)
+                except ChatUnverified:
+                    raise
                 except Exception:  # noqa: BLE001 - no click happened
                     return {**base, "approved": False,
                             "reason": "click_failed",
