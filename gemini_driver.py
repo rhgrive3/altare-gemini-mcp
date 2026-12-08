@@ -954,6 +954,18 @@ class GeminiDriver:
     # login_start's step errors so a failed start is diagnosable from
     # the tool result alone.
     VNC_LOG_PATH = "/tmp/xvnc-100.log"
+    # Chrome cache caps, applied to EVERY launch (headless and
+    # headed share start()'s args list). The data folder is 15 GiB
+    # and read 14.26 GiB used on 2026-12-08, almost all of it
+    # Chrome profile caches across the accounts: uncapped, each
+    # profile's disk/media caches grow to hundreds of MiB. 64 MiB
+    # each is plenty for the Gemini app and bounds a profile's
+    # cache growth; server_cleanup_caches (disk_tools.py) reclaims
+    # what accumulated before the caps.
+    CACHE_ARGS = (
+        "--disk-cache-size=67108864",   # 64 MiB
+        "--media-cache-size=67108864",  # 64 MiB
+    )
 
     def __init__(self, profile_dir: str, headless: bool = True,
                  browser_channel: str | None = None,
@@ -1056,6 +1068,9 @@ class GeminiDriver:
             # removes the standard automation tells (the
             # AutomationControlled blink feature / navigator.webdriver).
             "--disable-blink-features=AutomationControlled",
+            # Cache caps (see CACHE_ARGS): bound every profile's
+            # disk/media cache growth inside the 15 GiB data folder.
+            *self.CACHE_ARGS,
         ]
         if headless:
             viewport = {"width": self.BASE_VIEWPORT_WIDTH,
