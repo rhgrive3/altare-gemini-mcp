@@ -12,6 +12,18 @@ Storage: one JSON file (env JOBS_FILE, default /data/jobs.json —
 under the Altare data folder, so it survives redeploys), shaped
 {"version": 1, "accounts": {"<label>": {"<chat_id>": {job}}}}.
 
+The same file also carries two supervision side-tables (kept in
+the ledger file so they inherit its persistence + atomic-write
+rules):
+  - "cursors": gemini_get_delta read cursors, per account/chat
+    (see supervision.DeltaTracker / snapshot_to_cursor) — a
+    server restart resumes delta reads where they left off.
+  - "fingerprints": recent send fingerprints (account, chat,
+    sha256 of the prompt, timestamp) powering the send_prompt
+    double-post guard — a repeat send inside the window is
+    verified against the chat before anything is reposted.
+    Bounded to the last MAX_FINGERPRINTS_PER_ACCOUNT per account.
+
 Robustness rules:
   - Writes are atomic-ish: serialise to a temp file in the same
     directory, then os.replace() over the target.
@@ -36,6 +48,7 @@ MAX_PROMPT_CHARS = 500
 MAX_REPLY_CHARS = 2000
 MAX_EVENTS_PER_JOB = 50
 MAX_JOBS_PER_ACCOUNT = 200
+MAX_FINGERPRINTS_PER_ACCOUNT = 100
 
 # States gemini_retry treats as "the send failed — worth retrying".
 # "send_unconfirmed" is a send that returned without a chat id ever
@@ -60,7 +73,22 @@ class JobsLedger:
     # -- storage -----------------------------------------------------
 
     def _empty(self) -> dict:
-        return {"version": LEDGER_VERSION, "accounts": {}}
+        return {"version": LEDGER_VERSION, "accounts": {},
+                "cursors": {}, "fingerprints": {}}
+
+    @staticmethod
+    def _dict_of_dicts(value) -> dict:
+        """A {label: {key: dict}} side-table, shape-checked:
+        anything else reads as empty."""
+        if not isinstance(value, dict):
+            return {}
+        out = {}
+        for label, bucket in value.items():
+            if isinstance(bucket, dict):
+                out[label] = {key: item for key, item
+                              in bucket.items()
+                              if isinstance(item, dict)}
+        return out
 
     def _load(self) -> dict:
         """Load the ledger; ANY problem (missing file, bad JSON,
@@ -80,7 +108,10 @@ class JobsLedger:
                 accounts[label] = {
                     cid: job for cid, job in jobs.items()
                     if isinstance(job, dict)}
-        return {"version": LEDGER_VERSION, "accounts": accounts}
+        return {"version": LEDGER_VERSION, "accounts": accounts,
+                "cursors": self._dict_of_dicts(data.get("cursors")),
+                "fingerprints": self._dict_of_dicts(
+                    data.get("fingerprints"))}
 
     def _save(self, data: dict) -> None:
         """Atomic-ish write: temp file in the same dir + os.replace.
@@ -207,3 +238,66 @@ class JobsLedger:
                 if job.get("state") in FAILED_STATES
                 and (chat_id is None or job.get("chat_id") == chat_id)]
         return jobs[0] if jobs else None
+
+    # -- delta cursors (supervision side-table) ---------------------
+
+    def get_cursor(self, account: str,
+                   chat_id: str) -> dict | None:
+        """The persisted gemini_get_delta cursor for one chat, or
+        None. Shape is supervision.snapshot_to_cursor's; the
+        ledger stores it opaquely."""
+        data = self._load()
+        cursor = data["cursors"].get(account, {}).get(chat_id)
+        return dict(cursor) if cursor else None
+
+    def set_cursor(self, account: str, chat_id: str,
+                   cursor: dict) -> None:
+        """Persist one chat's delta cursor. Best-effort like every
+        ledger write — a failed save never fails the read it
+        belongs to."""
+        with self._lock:
+            data = self._load()
+            data["cursors"].setdefault(account, {})[chat_id] = \
+                dict(cursor)
+            self._save(data)
+
+    # -- send fingerprints (double-post guard side-table) -----------
+
+    def record_fingerprint(self, account: str, chat_key: str,
+                           fingerprint: str,
+                           ts: float | None = None) -> None:
+        """Remember one successful send's fingerprint (see
+        supervision.send_fingerprint) under its account, keyed by
+        the fingerprint itself: {chat, ts}. Bounded per account
+        (oldest by ts dropped)."""
+        with self._lock:
+            data = self._load()
+            bucket = data["fingerprints"].setdefault(account, {})
+            bucket[fingerprint] = {
+                "chat": chat_key,
+                "ts": float(ts if ts is not None else time.time())}
+            if len(bucket) > MAX_FINGERPRINTS_PER_ACCOUNT:
+                by_age = sorted(
+                    bucket.items(),
+                    key=lambda kv: kv[1].get("ts", 0))
+                for old_key, _ in by_age[
+                        :len(bucket) - MAX_FINGERPRINTS_PER_ACCOUNT]:
+                    del bucket[old_key]
+            self._save(data)
+
+    def find_fingerprint(self, account: str, chat_key: str,
+                         fingerprint: str, within_seconds: float,
+                         now: float | None = None) -> dict | None:
+        """The stored fingerprint entry when THIS account sent
+        THIS prompt to THIS chat within the window — the trigger
+        for send_prompt's verify-before-repost guard — else
+        None."""
+        data = self._load()
+        entry = data["fingerprints"].get(account, {}).get(
+            fingerprint)
+        if not entry or entry.get("chat") != chat_key:
+            return None
+        current = float(now if now is not None else time.time())
+        if current - float(entry.get("ts") or 0) > within_seconds:
+            return None
+        return dict(entry)

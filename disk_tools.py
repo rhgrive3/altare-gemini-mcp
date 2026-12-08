@@ -109,6 +109,21 @@ def breakdown(path: str, limit: int = 10) -> dict:
             "entries": entries[:limit]}
 
 
+def disk_usage_fraction(path: str) -> float | None:
+    """Used fraction (0..1) of the filesystem holding `path`,
+    via shutil.disk_usage — the cheap server-level fact behind
+    gemini_health's disk_full classification (P1-6). None when
+    the filesystem cannot be read. No tree walk: this is the
+    filesystem's own accounting, not our attribution."""
+    try:
+        usage = shutil.disk_usage(path)
+    except OSError:
+        return None
+    if usage.total <= 0:
+        return None
+    return usage.used / usage.total
+
+
 def build_usage_report(data_dir: str,
                        profiles: list[tuple[str, str]]) -> dict:
     """The server_disk_usage payload.
