@@ -113,6 +113,10 @@ SEL_FILE_INPUT = 'input[type="file"]'
 # via _TOGGLE_JS, reads a selection signature from both, clicks, and
 # only reports success when the signature afterwards shows the target
 # selected. These constants remain as documentation of the old guess.
+# VERIFIED live (2026-12-08, self-test on digest a4881167): the pills
+# are `gem-segmented-button` custom elements and the selection signal
+# is a class token ending in `-selected` on the pill itself
+# (`gem-segmented-button-selected`); aria/data/bg carry nothing.
 SEL_TASK_BUTTON = 'button:text-is("Task")'
 SEL_CHAT_BUTTON = 'button:text-is("Chat")'
 # The mode picker is NOT the model picker (see SEL_MODEL_PICKER): it
@@ -1011,8 +1015,13 @@ class GeminiDriver:
     @staticmethod
     def _signature_selected(sig: dict | None) -> bool | None:
         """Interpret one pill signature: True/False when an explicit
-        state attribute says so, else None (fall back to comparing the
-        pair's computed styles)."""
+        state signal says so, else None (fall back to comparing the
+        pair's computed styles). Signals, in order: aria-selected /
+        aria-pressed / aria-checked, data-state, then the class list —
+        the live toggle is a `gem-segmented-button` custom element
+        whose selected pill carries a class token ending in
+        `-selected` (e.g. `gem-segmented-button-selected`); a pill
+        with class tokens but no such token is not selected."""
         if not sig:
             return None
         for key in ("aria_selected", "aria_pressed", "aria_checked"):
@@ -1023,15 +1032,21 @@ class GeminiDriver:
         if data_state:
             return data_state in ("active", "selected", "checked",
                                   "on", "true")
+        tokens = (sig.get("class") or "").split()
+        if any(tok.endswith("-selected") for tok in tokens):
+            return True
+        if tokens:
+            return False
         return None
 
     @classmethod
     def _selected_label(cls, sigs: dict) -> str | None:
         """Which of {"Chat", "Task"} is currently selected, from both
-        pills' signatures. Explicit aria/data state wins; otherwise
-        the selected pill is the one with a non-transparent background
-        (the unselected pill renders as plain text). None when the
-        evidence does not decide."""
+        pills' signatures. Explicit state signals win (aria/data, then
+        the `-selected` class token — see _signature_selected);
+        otherwise the selected pill is the one with a non-transparent
+        background (the unselected pill renders as plain text). None
+        when the evidence does not decide."""
         states = {label: cls._signature_selected(sig)
                   for label, sig in sigs.items()}
         decided = [label for label, state in states.items() if state]
