@@ -15,7 +15,7 @@ Unit checks (no server, no browser):
 
 TestClient smoke (in-process MCP, throwaway token, tmp profile
 dirs — no browser is ever launched):
-  - tools/list -> 28 tools, incl. accounts_overview, and the gemini
+  - tools/list -> 30 tools, incl. accounts_overview, and the gemini
     tools carry an "account" parameter
   - browser_status -> top-level default-account fields PLUS an
     "accounts" map that includes "default"
@@ -192,15 +192,19 @@ def smoke_checks(tmp):
             check(f"call {name} status", resp.status_code, 200)
             return _tool_result(_result_payload(resp))
 
-        # tools/list: 28 tools, accounts_overview present, account
+        # tools/list: 30 tools, accounts_overview present, account
         # param on the gemini tools.
         r = client.post("/mcp",
                         json={"jsonrpc": "2.0", "id": 2,
                               "method": "tools/list", "params": {}},
                         headers=headers)
         tools = _result_payload(r)["result"]["tools"]
-        check("smoke tools/list count", len(tools), 28)
+        check("smoke tools/list count", len(tools), 30)
         by_name = {t["name"]: t for t in tools}
+        check("server_disk_usage present",
+              "server_disk_usage" in by_name, True)
+        check("server_cleanup_caches present",
+              "server_cleanup_caches" in by_name, True)
         check("accounts_overview present",
               "accounts_overview" in by_name, True)
         for name in ("gemini_new_chat", "gemini_list_chats",
@@ -238,6 +242,32 @@ def smoke_checks(tmp):
 
         # The overview/status calls must not have launched anything.
         check("no browser launched by reporting",
+              server.registry.running_labels(), [])
+
+        # Disk tools: usage resolves the data dir to the tmp root
+        # (the common parent of PROFILE_DIR / ACCOUNTS_DIR) and
+        # launches nothing; cleanup with every browser down frees
+        # nothing on an empty tree but succeeds, and a planted
+        # cache dir in the default profile is reclaimed.
+        usage = call("server_disk_usage", {}, 6)
+        check("disk usage data_dir", usage.get("data_dir"), tmp)
+        check("disk usage has default profile",
+              "default" in usage.get("profiles", {}), True)
+        check("disk usage launches nothing",
+              server.registry.running_labels(), [])
+        cache_dir = os.path.join(
+            server.registry.profile_dir_for("default"),
+            "Default", "Cache")
+        os.makedirs(cache_dir, exist_ok=True)
+        with open(os.path.join(cache_dir, "blob"), "wb") as fh:
+            fh.write(b"x" * 64)
+        cleaned = call("server_cleanup_caches", {}, 7)
+        check("cleanup freed the planted cache",
+              cleaned.get("total_freed_bytes"), 64)
+        check("cleanup removed the cache dir",
+              os.path.exists(cache_dir), False)
+        check("cleanup skipped nobody", cleaned.get("skipped"), [])
+        check("cleanup launches nothing",
               server.registry.running_labels(), [])
 
         # Invalid account label is rejected.
