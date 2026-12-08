@@ -8,6 +8,17 @@ Unit-level, from fixtures — no real browser:
     destructive dialog blocks; a bare "Continue" with no dialog
     container is "none"; a container without a request cue is
     "none"; "許可しない" never matches the approve list
+  - the ACTION WHITELIST layer: _match_actions extracts JP/EN
+    action words in appearance order with EN word boundaries
+    (no "test" in "latest", no "PR" in "practical"); a dialog
+    describing a specific action with a whitelisted action
+    approves and records matched_actions; a specific action with
+    zero hits is blocked as "action_not_whitelisted"; generic
+    asks need no action word; exclusions still override
+  - the conditional 送信/send entry: counts only with a context
+    word (チャット/指示/プロンプト, chat/instruction/prompt) in
+    the same text, recorded as "送信+プロンプト" / "send+prompt";
+    sending mail or an invoice stays unlisted -> pending
   - parse_auto_approve: default on, explicit off values off
   - ApprovalsLog: record/list round-trip (newest first, account
     and chat filters, dialog truncation, entry bound) and
@@ -147,6 +158,116 @@ def classifier_checks():
     check("許可しない never matches", got["decision"], "none")
 
 
+def whitelist_checks():
+    classify = GeminiDriver._classify_dialog
+    match = GeminiDriver._match_actions
+
+    # -- matched-action extraction -------------------------------------
+    check("match git push + 実行",
+          match("git push を実行しますか？"), ["push", "実行"])
+    check("match JP review/analyze in appearance order",
+          match("コードをレビューして問題を分析しますか？"),
+          ["レビュー", "分析"])
+    check("match EN run",
+          match("Gemini wants to run a command. "
+                "Allow it to continue?"), ["run"])
+    check("match PR/CI canonical, appearance order",
+          match("Approve the PR and run CI?"), ["PR", "run", "CI"])
+    check("no 'test' inside 'latest'",
+          match("Open the latest report?"), [])
+    check("no 'read' inside 'already'", match("already"), [])
+    check("no 'get' inside 'target'", match("target"), [])
+    check("no 'PR' inside 'practical'", match("practical"), [])
+    check("word-boundary hits still land",
+          match("run the test suite"), ["run", "test"])
+
+    # -- the whitelist gate ----------------------------------------------
+    got = classify(facts([(
+        "リモートの main ブランチに git push を実行しますか？",
+        ["許可する", "キャンセル"])]))
+    check("whitelisted action approves", got["decision"], "approve")
+    check("whitelisted matched_actions",
+          got["matched_actions"], ["ブランチ", "push", "実行"])
+
+    got = classify(facts([(
+        "Send the report to the team?", ["Allow", "Deny"])]))
+    check("unlisted action does not approve",
+          got["decision"], "blocked")
+    check("unlisted action reason", got["reason"],
+          "action_not_whitelisted")
+    check("unlisted action surfaces the button",
+          got["button_text"], "Allow")
+
+    got = classify(facts([(
+        "Open the latest report?", ["Continue", "Cancel"])]))
+    check("'latest' is not a whitelist hit -> pending",
+          got["reason"], "action_not_whitelisted")
+    got = classify(facts([(
+        "This approach is practical?", ["Continue", "Cancel"])]))
+    check("'practical' is not a PR hit -> pending",
+          got["reason"], "action_not_whitelisted")
+
+    # Generic asks describe no specific action: no whitelist word
+    # is required, and matched_actions is empty.
+    got = classify(facts([("許可しますか？", ["許可する"])]))
+    check("generic JP ask approves", got["decision"], "approve")
+    check("generic JP ask matched nothing",
+          got["matched_actions"], [])
+    got = classify(facts([(
+        "Do you want to continue?", ["Continue", "Cancel"])]))
+    check("generic EN ask approves", got["decision"], "approve")
+    check("generic EN ask matched nothing",
+          got["matched_actions"], [])
+
+    # Exclusions still override the whitelist layer entirely.
+    got = classify(facts([(
+        "ファイルを削除しますか？", ["はい", "キャンセル"])]))
+    check("delete dialog blocked by exclusion, not whitelist",
+          got["reason"], "destructive")
+    got = classify(facts([PAYMENT_CARD]))
+    check("payment still blocked as payment",
+          got["reason"], "payment")
+
+
+def send_checks():
+    classify = GeminiDriver._classify_dialog
+    match = GeminiDriver._match_actions
+
+    # -- conditional 送信 / send ------------------------------------------
+    check("send needs context: mail matches nothing",
+          match("メールを送信しますか"), [])
+    check("send + prompt JP",
+          match("プロンプトを送信しますか"), ["送信+プロンプト"])
+    check("send + first context by position",
+          match("チャットで指示を送信しますか"), ["送信+チャット"])
+    check("send + prompt EN",
+          match("Send this prompt?"), ["send+prompt"])
+    check("send without context EN matches nothing",
+          match("Send the invoice to the client?"), [])
+
+    got = classify(facts([(
+        "プロンプトを送信しますか？", ["許可する", "キャンセル"])]))
+    check("prompt send approves", got["decision"], "approve")
+    check("prompt send matched_actions",
+          got["matched_actions"], ["送信+プロンプト"])
+
+    got = classify(facts([(
+        "メールを送信しますか？", ["許可する", "キャンセル"])]))
+    check("mail send does not approve", got["decision"], "blocked")
+    check("mail send reason", got["reason"],
+          "action_not_whitelisted")
+
+    got = classify(facts([(
+        "Send the invoice to the client?", ["Allow", "Deny"])]))
+    check("invoice send does not approve",
+          got["reason"], "action_not_whitelisted")
+    got = classify(facts([(
+        "Send this prompt?", ["Allow", "Deny"])]))
+    check("EN prompt send approves", got["decision"], "approve")
+    check("EN prompt send matched_actions",
+          got["matched_actions"], ["send+prompt"])
+
+
 def parse_checks():
     check("AUTO_APPROVE unset -> on", parse_auto_approve(None), True)
     check("AUTO_APPROVE '1' -> on", parse_auto_approve("1"), True)
@@ -195,6 +316,13 @@ def log_checks():
     stored = log.list_entries("default", "chat444")[0]
     check("dialog text truncated to 300",
           len(stored["dialog_text"]), 300)
+    check("record without actions stores an empty list",
+          stored["matched_actions"], [])
+    log.record("default", "chat445", "許可する", "pushしますか？",
+               matched_actions=["push", "実行"])
+    stored = log.list_entries("default", "chat445")[0]
+    check("matched_actions round-trips",
+          stored["matched_actions"], ["push", "実行"])
 
     # Corruption tolerance: garbage and wrong shape both read as
     # empty, and recording afterwards works (overwrites the junk).
@@ -297,10 +425,15 @@ async def plumbing_checks():
     check("auto_approved reported", len(state["auto_approved"]), 1)
     check("auto_approved button",
           state["auto_approved"][0]["button_text"], "許可する")
+    check("auto_approved matched_actions",
+          state["auto_approved"][0]["matched_actions"],
+          ["実行", "作成"])
     check("no pending dialog", "pending_dialog" in state, False)
     check("click written to the log",
           [e["chat_id"] for e in log.list_entries()],
           ["abc123def456"])
+    check("log entry carries matched_actions",
+          log.list_entries()[0]["matched_actions"], ["実行", "作成"])
     state2 = await driver.get_state("abc123def456")
     check("second get_state drains to empty",
           state2["auto_approved"], [])
@@ -334,6 +467,20 @@ async def plumbing_checks():
     check("blocked: pending reason",
           state["pending_dialog"]["reason"], "payment")
     check("blocked: nothing new in the log",
+          len(log.list_entries(limit=0)), before)
+
+    # Not-whitelisted action: surfaced as pending, never clicked.
+    page = FakePage([facts([(
+        "メールを送信しますか？", ["許可する", "キャンセル"])])])
+    driver = make_driver(page, log)
+    state = await driver.get_state("abc123def456")
+    check("not whitelisted: no click", page.clicks, [])
+    check("not whitelisted: nothing approved",
+          state["auto_approved"], [])
+    check("not whitelisted: pending reason",
+          state["pending_dialog"]["reason"],
+          "action_not_whitelisted")
+    check("not whitelisted: nothing new in the log",
           len(log.list_entries(limit=0)), before)
 
 
@@ -418,6 +565,8 @@ def smoke_checks():
 
 def main():
     classifier_checks()
+    whitelist_checks()
+    send_checks()
     parse_checks()
     log_checks()
     asyncio.run(plumbing_checks())
