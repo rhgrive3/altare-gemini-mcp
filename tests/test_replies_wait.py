@@ -140,7 +140,8 @@ async def wait_checks():
     elapsed = time.monotonic() - started
     check("always empty: latest_reply", state["latest_reply"], "")
     check("always empty: response_count", state["response_count"], 0)
-    check("always empty: state", state["state"], "finished")
+    check("always empty: state", state["state"], "unknown")
+    check("always empty: error kind", state["error_kind"], "chat_unverified")
     check_true("always empty: polled more than once",
                page.extractions > 1, f"attempts={page.extractions}")
     check_true("always empty: waited out the window",
@@ -175,6 +176,23 @@ async def wait_checks():
     check("switch: chat_id", out["chat_id"], "abc123def456")
     check_true("switch: waited (>= 2 extractions)",
                page.extractions >= 2, f"attempts={page.extractions}")
+
+    # Exact conversation identity, not merely a matching URL substring.
+    for wrong in (HOME_URL, "https://gemini.google.com/app/ffffffff",
+                  "https://example.org/app/abc123def456",
+                  CHAT_URL + "dead", CHAT_URL + "/other"):
+        page = StubPage(wrong, [["not our conversation"]])
+        driver = make_driver(page)
+        for read in (driver.get_state, driver.switch_chat):
+            try:
+                await read("abc123def456")
+            except gemini_driver.ChatUnverified:
+                pass
+            else:
+                raise AssertionError(f"accepted wrong chat: {wrong}")
+    check("query is allowed",
+          GeminiDriver._chat_id_from_url(CHAT_URL + "?hl=ja"),
+          "abc123def456")
 
     print("all replies-wait checks passed")
 
