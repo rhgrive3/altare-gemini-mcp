@@ -73,7 +73,7 @@ RUN apt-get update \
         apt-get install -y --no-install-recommends google-chrome-stable \
     && rm -rf /var/lib/apt/lists/*
 
-COPY server.py gemini_driver.py jobs_ledger.py approvals_log.py disk_tools.py watcher.py core_guard.py ./
+COPY server.py gemini_driver.py jobs_ledger.py approvals_log.py disk_tools.py watcher.py core_guard.py supervision.py ./
 COPY novnc/ /opt/novnc/
 
 # Chromium in a 4 GiB container: keep the browser's footprint small.

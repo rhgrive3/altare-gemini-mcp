@@ -94,12 +94,27 @@ from gemini_driver import (
     DriverRegistry,
     GeminiDriver,
     LoginRequired,
+    ModelUnverified,
     sanitize_account_label,
 )
 from approvals_log import ApprovalsLog
 from core_guard import disable_core_dumps, sweep_core_dumps
-from disk_tools import build_usage_report, cleanup_profiles, resolve_data_dir
+from disk_tools import (
+    build_usage_report,
+    cleanup_profiles,
+    disk_usage_fraction,
+    resolve_data_dir,
+)
 from jobs_ledger import JobsLedger
+from supervision import (
+    DeltaTracker,
+    agent_summary,
+    build_snapshot,
+    diff_snapshots,
+    error_kind_for_exception,
+    error_kind_for_health,
+    send_fingerprint,
+)
 from watcher import ChatWatcher, WatchStore, parse_watcher_enabled
 
 # Core dumps FIRST, before anything else in this process runs:
@@ -152,6 +167,21 @@ async def _app_lifespan(_app):
             await w.start()
         except Exception as exc:  # noqa: BLE001
             print(f"[watcher] startup failed: {exc!r}", flush=True)
+        # Adoption (P1-8): chats the jobs ledger last saw
+        # "generating" join the watch set, so generations in
+        # flight across this restart are watched to completion
+        # even when the persisted watch file never recorded them.
+        led = globals().get("ledger")
+        if led is not None:
+            try:
+                adopted = adopt_generating_chats(led, w)
+                if adopted:
+                    print(f"[watcher] adopted {len(adopted)} "
+                          f"generating chat(s) from the jobs "
+                          f"ledger: {adopted}", flush=True)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[watcher] ledger adoption failed: {exc!r}",
+                      flush=True)
     try:
         yield
     finally:
@@ -180,6 +210,15 @@ driver = registry.get("default")
 # the operation it records.
 ledger = JobsLedger(JOBS_FILE)
 
+# Delta cursors for gemini_get_delta (supervision.DeltaTracker):
+# the last-seen snapshot per (account, chat), in memory, persisted
+# through the jobs ledger so a restart resumes cursors instead of
+# re-reporting whole chats. Plain reads (get_state / batch_status
+# / batch_get_state) advance the baseline via _observe_read;
+# gemini_get_delta diffs against it.
+delta_tracker = DeltaTracker(load_cursor=ledger.get_cursor,
+                             save_cursor=ledger.set_cursor)
+
 
 async def _watcher_state_pass(label: str, chat_id: str) -> dict:
     """The watcher's poll: the SAME state pass the gemini_get_state
@@ -204,7 +243,12 @@ watcher = ChatWatcher(WatchStore(WATCH_FILE),
 
 
 def _err(exc: Exception) -> dict:
-    return {"error": type(exc).__name__, "detail": str(exc)}
+    """The standard tool-error shape, now carrying the shared
+    error taxonomy (supervision.ERROR_KINDS): error_kind lets a
+    supervisor distinguish a login wall from a browser crash
+    from a network stall without parsing the exception text."""
+    return {"error": type(exc).__name__, "detail": str(exc),
+            "error_kind": error_kind_for_exception(exc)}
 
 
 def _with_launch_report(label: str, result):
@@ -281,6 +325,67 @@ def _record_state(label: str, chat_id: str, result: dict) -> None:
         _notify_watcher(label, chat_id, result.get("state"))
     except Exception:  # noqa: BLE001
         pass
+
+
+# Window for the send_prompt double-post guard (P1-8): an
+# identical (account, chat, prompt) fingerprint recorded within
+# this many seconds triggers verify-before-repost.
+SEND_FINGERPRINT_WINDOW_SECONDS = 600.0
+
+
+def _record_fingerprint(label: str, chat_key: str | None,
+                        text: str) -> None:
+    """Best-effort: remember a successful send's fingerprint in
+    the jobs ledger (see supervision.send_fingerprint)."""
+    try:
+        if chat_key:
+            ledger.record_fingerprint(
+                label, chat_key,
+                send_fingerprint(label, chat_key, text))
+    except Exception:  # noqa: BLE001 - never fail the send
+        pass
+
+
+def _observe_read(label: str, chat_id: str, result: dict,
+                  error_kind: str = "ok",
+                  model: str | None = None) -> None:
+    """Advance the gemini_get_delta cursor from a plain read
+    (get_state / batch_status / batch_get_state): the read's
+    snapshot becomes the baseline the next delta diffs against.
+    Best-effort — the cursor never fails the read. The watcher
+    deliberately does NOT advance cursors (its polls are not a
+    supervisor read; the completion it records stays visible to
+    the next get_delta via the ledger-independent baseline)."""
+    try:
+        delta_tracker.observe(
+            label, chat_id,
+            build_snapshot(result, error_kind=error_kind,
+                           model=model))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def adopt_generating_chats(led: JobsLedger,
+                           watch: ChatWatcher) -> list[tuple[str, str]]:
+    """Watcher startup adoption (P1-8): every chat whose latest
+    jobs-ledger state is "generating" enters the watch set, so a
+    server rebuild/redeploy resumes watching generations that
+    were in flight across the restart — not only the chats the
+    persisted watch file remembered (a chat sent just before a
+    crash may exist only in the ledger). Returns the adopted
+    (account, chat_id) pairs. Best-effort per job."""
+    adopted: list[tuple[str, str]] = []
+    for job in led.list_jobs():
+        chat_id = job.get("chat_id")
+        if job.get("state") != "generating" or not chat_id:
+            continue
+        label = job.get("account") or "default"
+        try:
+            watch.add(label, chat_id)
+        except Exception:  # noqa: BLE001 - adoption never blocks
+            continue
+        adopted.append((label, chat_id))
+    return adopted
 
 
 # ---------------------------------------------------------------------------
@@ -585,7 +690,8 @@ async def gemini_switch_chat(chat_id: str,
 async def gemini_send_prompt(chat_id: str, text: str,
                              task_mode: bool = False,
                              model: str = "Neon",
-                             account: str = "default") -> dict:
+                             account: str = "default",
+                             strict_model: bool = False) -> dict:
     """Send a prompt to a chat in one account.
 
     chat_id: an existing Gemini chat id (in THIS account), or "new"
@@ -596,6 +702,12 @@ async def gemini_send_prompt(chat_id: str, text: str,
                evidence) when the switch cannot be verified.
     model: model label to select in the picker (default "Neon";
            pass "" to leave the current selection unchanged).
+    strict_model: when true and a model is requested, the send
+           only proceeds when the picker POSITIVELY verifies the
+           requested model as selected (opening the menu, switching
+           if needed, re-reading). Any failure aborts WITHOUT
+           sending: the result carries error_kind
+           "model_unverified" and the picker's evidence.
     Returns the resolved chat_id and state ("generating" right after send).
     Every attempt (success, unconfirmed, or raised) is recorded in
     the jobs ledger — see gemini_get_jobs / gemini_retry.
@@ -604,33 +716,109 @@ async def gemini_send_prompt(chat_id: str, text: str,
     in-scope approval is clicked and reported as "auto_approved";
     an excluded dialog (payment/consent/credential/destructive)
     is reported as "pending_dialog" and never clicked.
+
+    Double-post guard: for an EXISTING chat, when an identical
+    prompt was recorded as sent within the last 10 minutes, the
+    chat's visible user messages are checked first. If the prompt
+    is already there, nothing is reposted and the result is
+    {already_sent: true}. If it is not visible, the send proceeds
+    (with "idempotency_unverified": true when the chat's messages
+    could not be read at all, so the check itself was inconclusive).
     """
     try:
         label = sanitize_account_label(account)
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
+    drv = registry.get(label)
+    idempotency_unverified = False
+    if chat_id != "new":
+        try:
+            hit = ledger.find_fingerprint(
+                label, chat_id,
+                send_fingerprint(label, chat_id, text),
+                SEND_FINGERPRINT_WINDOW_SECONDS)
+        except Exception:  # noqa: BLE001 - the guard never blocks
+            hit = None
+        if hit is not None:
+            try:
+                messages = await drv.get_user_messages(chat_id)
+            except Exception:  # noqa: BLE001
+                messages = []
+            if messages and _prompt_already_present(text, messages):
+                state = None
+                try:
+                    state = await drv.get_state(chat_id)
+                    _record_state(label, chat_id, state)
+                except Exception:  # noqa: BLE001 - best-effort
+                    state = None
+                return _with_launch_report(label, {
+                    "account": label, "chat_id": chat_id,
+                    "already_sent": True, "sent": False,
+                    "state": (state or {}).get("state"),
+                    "current_state": state,
+                    "note": "an identical prompt was sent to this "
+                            "chat within the last 10 minutes and "
+                            "is visible in it; nothing was "
+                            "reposted"})
+            if not messages:
+                # A chat we verifiably sent to shows its user
+                # messages; an empty read means the page could
+                # not be read — the guard is inconclusive, so the
+                # send proceeds but says so.
+                idempotency_unverified = True
     try:
-        result = await registry.get(label).send_prompt(
-            chat_id, text, task_mode=task_mode, model=model or None)
+        result = await drv.send_prompt(
+            chat_id, text, task_mode=task_mode, model=model or None,
+            strict_model=strict_model)
     except LoginRequired as exc:
         _record_send(label, chat_id, text, task_mode, model or None,
                      error=exc)
         return _err(exc)
+    except ModelUnverified as exc:
+        _record_send(label, chat_id, text, task_mode, model or None,
+                     error=exc)
+        return {"account": label,
+                "chat_id": chat_id if chat_id != "new" else None,
+                "sent": False, **_err(exc),
+                "model_verification": exc.verification}
     except Exception as exc:  # noqa: BLE001
         _record_send(label, chat_id, text, task_mode, model or None,
                      error=exc)
         return _err(exc)
     _record_send(label, chat_id, text, task_mode, model or None,
                  result=result)
-    return _with_launch_report(label, {"account": label, **result})
+    _record_fingerprint(label, result.get("chat_id"), text)
+    out = {"account": label, **result}
+    if idempotency_unverified:
+        out["idempotency_unverified"] = True
+        out["note"] = ("a matching send fingerprint exists but "
+                       "the chat's messages could not be read to "
+                       "verify; the prompt was sent — check the "
+                       "chat if a duplicate would matter")
+    return _with_launch_report(label, out)
 
 
 @mcp.tool
 async def gemini_get_state(chat_id: str,
                            account: str = "default") -> dict:
-    """Return generating/finished state and the latest reply text of
-    a chat in one account. The observation is also written to the
-    jobs ledger (see gemini_get_history).
+    """Return a chat's state in one account, with Task-mode agent
+    separation:
+
+      state / task_state — the OVERALL task state: "generating"
+        while the parent is generating OR any Task-mode agent is
+        still running (a finished parent with running children
+        is NOT finished), else "finished".
+      parent_state — the parent conversation's own state alone.
+      agents — the agent/step entries the Task UI shows
+        ({label, status, activity, result_excerpt,
+        completed_at, ...}).
+      latest_reply / all_replies / response_count — as before.
+      error_kind — "ok" for a successful read (see the shared
+        error taxonomy).
+
+    The observation is written to the jobs ledger (see
+    gemini_get_history) and advances the gemini_get_delta cursor
+    for this chat.
 
     The result also carries "auto_approved": approval dialogs the
     auto-approve mechanism clicked for this chat since the
@@ -643,7 +831,9 @@ async def gemini_get_state(chat_id: str,
         label = sanitize_account_label(account)
         result = await registry.get(label).get_state(chat_id)
         _record_state(label, chat_id, result)
-        return _with_launch_report(label, {"account": label, **result})
+        _observe_read(label, chat_id, result)
+        return _with_launch_report(
+            label, {"account": label, "error_kind": "ok", **result})
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
@@ -903,15 +1093,36 @@ async def server_cleanup_caches() -> dict:
 @mcp.tool
 async def gemini_health(account: str = "default") -> dict:
     """Classify one account's health from its live page:
-    "ok" / "logged_out" / "browser_down" / "crashed" /
-    "generating" / "usage_limit" / "unknown", plus the facts the
-    classification used (logged_in, generating,
-    usage_limit_detected). NEVER launches a browser — a down
-    browser is reported as browser_down."""
+    "ok" / "logged_out" / "browser_down" / "browser_crash" /
+    "generating" / "usage_limit" / "disk_full" / "unknown", plus
+    the facts the classification used (logged_in, generating,
+    usage_limit_detected) and "error_kind" from the shared error
+    taxonomy (supervision.ERROR_KINDS) — the same vocabulary
+    every tool result uses. "disk_full" is the server-level
+    class: the data filesystem at >= 95% used (disk_full /
+    disk_used_fraction report the measurement; it overrides only
+    the soft ok/unknown classes — an account-level failure stays
+    the headline). NEVER launches a browser — a down browser is
+    reported as browser_down."""
     try:
         label = sanitize_account_label(account)
         result = await registry.get(label).health()
-        return {"account": label, **result}
+        data_dir = resolve_data_dir(PROFILE_DIR, ACCOUNTS_DIR,
+                                    os.environ)
+        fraction = disk_usage_fraction(data_dir)
+        disk_full = fraction is not None and fraction >= 0.95
+        error_kind = error_kind_for_health(result.get("health"),
+                                           disk_full=disk_full)
+        out = {"account": label, **result,
+               "disk_full": disk_full,
+               "disk_used_fraction": (round(fraction, 4)
+                                      if fraction is not None
+                                      else None),
+               "error_kind": error_kind}
+        if error_kind == "disk_full" \
+                and result.get("health") != "disk_full":
+            out["health"] = "disk_full"
+        return out
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
@@ -1079,6 +1290,7 @@ async def _batch_send_one(index: int, item) -> dict:
                 **_err(exc)}
     _record_send(label, chat_id, text, task_mode, model or None,
                  result=result)
+    _record_fingerprint(label, result.get("chat_id"), text)
     return _with_launch_report(
         label, {"index": index, "account": label, "ok": True,
                 "chat_id": result.get("chat_id"),
@@ -1128,9 +1340,11 @@ async def gemini_batch_send(items: list) -> dict:
 
 async def _state_for(label: str, chat_id: str) -> dict:
     """get_state through the registry, with the ledger update —
-    the state source for wait_any / batch_get_state."""
+    the state source for wait_any / batch_get_state. The read
+    also advances the gemini_get_delta cursor."""
     result = await registry.get(label).get_state(chat_id)
     _record_state(label, chat_id, result)
+    _observe_read(label, chat_id, result)
     return _with_launch_report(label, result)
 
 
@@ -1243,9 +1457,16 @@ async def gemini_batch_get_state(targets: list) -> dict:
 async def gemini_get_agents(account: str = "default",
                             chat_id: str = "") -> dict:
     """What the Task-mode UI itself shows about its internal
-    agents/steps for one chat: {agents: [{label, status, text,
-    source}], raw_texts, note}. Status is read from the UI's own
-    words (running / done / stopped / error / unknown). This is
+    agents/steps for one chat: {agents: [{label, status, activity,
+    result_excerpt, completed_at, text, source}], raw_texts,
+    parent_state, task_state, note}. Status is read from the UI's
+    own words (running / done / stopped / error / unknown);
+    activity is the latest work line the entry shows,
+    result_excerpt the result text it shows once finished,
+    completed_at a timestamp the entry itself displays verbatim
+    — fields the UI does not show are null, never invented.
+    task_state follows the supervision rule: "generating" while
+    the parent OR any agent is still running. This is
     UI-visible information only — when the page exposes nothing
     agent-like, agents is empty and the note says so; counts are
     never invented. The scrape patterns are first-cut (see
@@ -1257,6 +1478,332 @@ async def gemini_get_agents(account: str = "default",
         result = await registry.get(label).get_agents(chat_id)
         return _with_launch_report(
             label, {"account": label, "chat_id": chat_id, **result})
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+
+
+# ---------------------------------------------------------------------------
+# Supervision: batch status, event waiting, delta reads, model read
+#
+# The tools a ChatGPT supervisor drives a fleet of Task chats
+# with. All of them share _status_for (the supervision read:
+# driver get_state + jobs-ledger recording + delta-cursor
+# advance, optionally with the picker's selected model) and the
+# _status_entry shape, so one target looks the same in every
+# result. task_state everywhere follows the P0-1 rule (see
+# supervision.compute_task_state): generating while the parent
+# OR any agent runs.
+# ---------------------------------------------------------------------------
+
+async def _status_for(label: str, chat_id: str,
+                      include_model: bool = False) -> dict:
+    """The supervision read for one chat. With include_model, the
+    picker's currently selected model is read too (best-effort:
+    any failure leaves model None — the status itself never
+    fails over a picker read)."""
+    drv = registry.get(label)
+    result = await drv.get_state(chat_id)
+    _record_state(label, chat_id, result)
+    model = None
+    if include_model:
+        try:
+            info = await drv.get_current_model(chat_id)
+            model = info.get("selected_model")
+        except Exception:  # noqa: BLE001 - model is best-effort
+            model = None
+    _observe_read(label, chat_id, result, model=model)
+    return _with_launch_report(label, {**result, "model": model})
+
+
+def _status_entry(label: str, chat_id: str, payload: dict,
+                  index: int | None = None) -> dict:
+    """The per-target supervision shape shared by
+    gemini_batch_status and gemini_wait_event snapshots:
+    {account, chat_id, ok, parent_state, task_state, state,
+    agents: {total, running, completed, list}, model,
+    latest_reply_excerpt (<=500 chars), pending_dialog (bool),
+    error_kind}. "state" mirrors task_state for consumers that
+    only know the old field."""
+    entry: dict = {}
+    if index is not None:
+        entry["index"] = index
+    task_state = payload.get("task_state") or payload.get("state")
+    entry.update({
+        "account": label,
+        "chat_id": chat_id,
+        "ok": True,
+        "parent_state": payload.get("parent_state")
+        or payload.get("state"),
+        "task_state": task_state,
+        "state": task_state,
+        "agents": agent_summary(payload.get("agents")),
+        "model": payload.get("model"),
+        "latest_reply_excerpt":
+            (payload.get("latest_reply") or "")[:500],
+        "response_count": payload.get("response_count"),
+        "pending_dialog": payload.get("pending_dialog") is not None,
+        "error_kind": payload.get("error_kind", "ok"),
+    })
+    if payload.get("pending_dialog") is not None:
+        entry["pending_dialog_detail"] = payload["pending_dialog"]
+    return entry
+
+
+async def _batch_status_one(index: int, target) -> dict:
+    """One gemini_batch_status entry, failure-isolated like the
+    other batch readers — a dead target reports its error_kind
+    and never fails the rest."""
+    if not isinstance(target, dict):
+        return {"index": index, "ok": False, "error": "BadTarget",
+                "error_kind": "unknown",
+                "detail": "target must be an object"}
+    account = target.get("account") or "default"
+    chat_id = target.get("chat_id") or ""
+    if not chat_id:
+        return {"index": index, "account": account, "ok": False,
+                "error": "MissingField", "error_kind": "unknown",
+                "detail": "each target needs a chat_id"}
+    try:
+        label = sanitize_account_label(account)
+        payload = await _status_for(label, chat_id,
+                                    include_model=True)
+        return _status_entry(label, chat_id, payload, index=index)
+    except Exception as exc:  # noqa: BLE001 - isolated per target
+        return {"index": index, "account": account,
+                "chat_id": chat_id, "ok": False, **_err(exc)}
+
+
+@mcp.tool
+async def gemini_batch_status(targets: list) -> dict:
+    """One-call supervision snapshot for many chats, across
+    accounts: targets are [{account?, chat_id}, ...] (cap 25,
+    same as gemini_batch_send). Returns {count, results} in
+    request order; each entry: {account, chat_id, ok,
+    parent_state, task_state, agents: {total, running,
+    completed, list}, model (the picker's selected label, when
+    readable), latest_reply_excerpt (<=500 chars), pending_dialog
+    (bool), error_kind}. task_state is "generating" while the
+    parent OR any agent is still running. One target's failure is
+    isolated into its own entry (ok: false + error_kind) and
+    never fails the others. Observations are recorded in the
+    jobs ledger and advance the gemini_get_delta cursors, like
+    individual get_state calls."""
+    targets = targets or []
+    results = await _run_batch(targets[:MAX_BATCH_ITEMS],
+                               _batch_status_one)
+    for i in range(MAX_BATCH_ITEMS, len(targets)):
+        results.append({
+            "index": i, "ok": False, "error": "BatchTooLarge",
+            "error_kind": "unknown",
+            "detail": f"over the {MAX_BATCH_ITEMS}-target "
+                      "per-call cap; not attempted"})
+    return {"count": len(results), "results": results}
+
+
+# Event kinds gemini_wait_event can fire on (the supervision
+# diff vocabulary + the baseline-observable "finished").
+EVENT_KINDS = ("agent_completed", "new_reply", "approval_pending",
+               "error", "finished")
+WAIT_EVENT_POLL_SECONDS = 3.0
+
+
+async def _wait_event(state_fn, targets: list, event_kinds,
+                      timeout_seconds,
+                      poll_seconds: float = WAIT_EVENT_POLL_SECONDS,
+                      cap_seconds: float = MAX_WAIT_SECONDS,
+                      sleep=None, clock=None) -> dict:
+    """Poll state_fn(label, chat_id) for every target until a
+    watched event fires on ANY target, or the timeout expires.
+
+    Events are snapshot TRANSITIONS (supervision.diff_snapshots):
+    an agent completing, a new reply, an approval dialog
+    appearing, an error classification, the task finishing. The
+    first poll establishes each target's baseline — except for
+    the state-like conditions observable without history
+    (already finished / approval already pending / the read
+    itself failing), which fire from the baseline directly.
+    Returns {fired: [{account, chat_id, event, detail}],
+    snapshot: [per-target _status_entry], timed_out,
+    waited_seconds, cap_applied, effective_timeout_seconds}.
+    state_fn/sleep/clock are injectable for tests. A target whose
+    read raises rides along with its error_kind — it can still
+    fire "error", and it never breaks the wait."""
+    import time as _time
+
+    sleep = sleep or asyncio.sleep
+    clock = clock or _time.monotonic
+    kinds = [k for k in (event_kinds or EVENT_KINDS)
+             if k in EVENT_KINDS] or list(EVENT_KINDS)
+    requested = max(0.0, float(timeout_seconds))
+    effective = min(requested, float(cap_seconds))
+    started = clock()
+    deadline = started + effective
+    prev: dict[tuple[str, str], dict] = {}
+    entries: list[dict] = []
+    while True:
+        entries = []
+        fired: list[dict] = []
+        for target in targets:
+            account = target.get("account") or "default"
+            chat_id = target.get("chat_id") or ""
+            try:
+                label = sanitize_account_label(account)
+                payload = await state_fn(label, chat_id)
+                kind = payload.get("error_kind", "ok")
+                entry = _status_entry(label, chat_id, payload)
+            except Exception as exc:  # noqa: BLE001 - isolated
+                label = account
+                kind = error_kind_for_exception(exc)
+                payload = {"state": "unknown", "error_kind": kind}
+                entry = {"account": account, "chat_id": chat_id,
+                         "ok": False, "parent_state": "unknown",
+                         "task_state": "unknown",
+                         "state": "unknown", "error_kind": kind,
+                         **_err(exc)}
+            entries.append(entry)
+            snap = build_snapshot(payload, error_kind=kind)
+            key = (label, chat_id)
+            baseline = prev.get(key)
+            if baseline is None:
+                if "finished" in kinds \
+                        and snap["task_state"] == "finished":
+                    fired.append({"account": label,
+                                  "chat_id": chat_id,
+                                  "event": "finished",
+                                  "detail": {"from": None}})
+                if "approval_pending" in kinds \
+                        and snap["pending_dialog"]:
+                    fired.append({"account": label,
+                                  "chat_id": chat_id,
+                                  "event": "approval_pending",
+                                  "detail": {}})
+                if "error" in kinds \
+                        and kind not in ("ok", "unknown"):
+                    fired.append({"account": label,
+                                  "chat_id": chat_id,
+                                  "event": "error",
+                                  "detail": {"error_kind": kind}})
+            else:
+                delta = diff_snapshots(baseline, snap)
+                for event in delta["events"]:
+                    if event["event"] in kinds:
+                        fired.append({"account": label,
+                                      "chat_id": chat_id, **event})
+            prev[key] = snap
+        waited = clock() - started
+        if fired:
+            return {"fired": fired, "snapshot": entries,
+                    "timed_out": False, "waited_seconds": waited,
+                    "cap_applied": requested > effective,
+                    "effective_timeout_seconds": effective}
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return {"fired": [], "snapshot": entries,
+                    "timed_out": True, "waited_seconds": waited,
+                    "cap_applied": requested > effective,
+                    "effective_timeout_seconds": effective}
+        await sleep(min(poll_seconds, remaining))
+
+
+@mcp.tool
+async def gemini_wait_event(targets: list, events: list = None,
+                            timeout_seconds: float = 20) -> dict:
+    """Wait until something CHANGES on any of the target chats,
+    instead of polling them one by one.
+
+    targets: [{account?, chat_id}, ...]. events: the subset of
+    ["agent_completed", "new_reply", "approval_pending",
+    "error", "finished"] to watch (default: all). Polls every
+    ~3s with the same state pass as gemini_get_state (auto-
+    approve applies; observations land in the jobs ledger) and
+    returns AS SOON AS any watched event fires on any target:
+    {fired: [{account, chat_id, event, detail}], snapshot:
+    [every target's current status], timed_out: false}. On
+    timeout: {fired: [], snapshot, timed_out: true}. The first
+    poll is a baseline: transitions are detected from the
+    second poll on, except already-finished / approval-already-
+    pending / read-error, which fire immediately. Server-side
+    cap: 600s (a larger timeout is clamped — see cap_applied)."""
+    normalised = [t if isinstance(t, dict) else {}
+                  for t in (targets or [])]
+    if not normalised:
+        return {"error": "NoTargets", "error_kind": "unknown",
+                "detail": "targets must be a non-empty list"}
+
+    async def state_fn(label: str, chat_id: str) -> dict:
+        return await _status_for(label, chat_id)
+
+    return await _wait_event(state_fn, normalised, events,
+                             timeout_seconds)
+
+
+async def _delta_for(label: str, chat_id: str) -> dict:
+    """One gemini_get_delta read: a fresh supervision snapshot
+    diffed against the chat's cursor. Deliberately does NOT go
+    through _observe_read — the tracker diff IS the cursor
+    update for this path."""
+    result = await registry.get(label).get_state(chat_id)
+    _record_state(label, chat_id, result)
+    snapshot = build_snapshot(result, error_kind="ok")
+    delta = delta_tracker.diff(label, chat_id, snapshot)
+    return {"account": label, "chat_id": chat_id,
+            "parent_state": snapshot["parent_state"],
+            "task_state": snapshot["task_state"],
+            "response_count": snapshot["response_count"],
+            "pending_dialog": snapshot["pending_dialog"],
+            "error_kind": "ok", **delta}
+
+
+@mcp.tool
+async def gemini_get_delta(account: str = "default",
+                           chat_id: str = "") -> dict:
+    """What changed in one chat since the last read of it
+    (gemini_get_state / gemini_batch_status / gemini_batch_
+    get_state / gemini_get_delta — whichever was most recent):
+    {new_replies (full texts of replies that are new or still
+    being written), completed_agents (agents that finished
+    since), state_transition ({from, to} or null),
+    pending_dialog_appeared, events, parent_state, task_state,
+    response_count, initial, cursor_reset}.
+
+    The cursor lives server-side per (account, chat) and is
+    persisted in the jobs ledger, so it survives server
+    restarts. The FIRST read of a chat returns its full current
+    picture with initial: true. cursor_reset: true means the
+    stored baseline contradicted the page (the reply count
+    shrank) and the delta re-reports the full picture — nothing
+    is silently dropped either way."""
+    try:
+        label = sanitize_account_label(account)
+        if not chat_id:
+            return {"account": label, "error": "MissingField",
+                    "error_kind": "unknown",
+                    "detail": "chat_id is required"}
+        result = await _delta_for(label, chat_id)
+        return _with_launch_report(label, result)
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+
+
+@mcp.tool
+async def gemini_get_model(account: str = "default",
+                           chat_id: str = "") -> dict:
+    """Read the model picker's CURRENT selection for one account
+    (on the given chat's page, or the account's app page):
+    {selected_model, options_visible, verified}. verified means
+    the open menu positively showed a selected entry — an
+    unopenable picker returns selected_model null and verified
+    false; labels are never invented. Pair with
+    gemini_send_prompt's strict_model when a send must not go
+    out under an unverified model."""
+    try:
+        label = sanitize_account_label(account)
+        result = await registry.get(label).get_current_model(
+            chat_id or None)
+        return _with_launch_report(
+            label, {"account": label,
+                    "chat_id": chat_id or None,
+                    "error_kind": "ok", **result})
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
