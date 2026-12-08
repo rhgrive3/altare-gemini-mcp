@@ -251,6 +251,13 @@ cannot recur at the same rate. The data dir the tools resolve
 is `DATA_DIR` when set, else the common parent of
 `PROFILE_DIR` / `ACCOUNTS_DIR` (`/data`).
 
+Core dumps: server startup sets `RLIMIT_CORE` to 0 — Chrome
+inherits the limit, so crashes write no `core.*` files — and
+sweeps any pre-existing `core.*` dumps from the container home
+at boot (the 16.79 GiB over-limit reading later on 2026-12-08
+was 43 Chrome core dumps in the home dir, deleted by hand;
+they cannot regrow now).
+
 ### Models, limits, batch, agents
 
 `gemini_get_models(account)` opens the model picker and returns
