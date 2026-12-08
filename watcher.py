@@ -47,6 +47,11 @@ Behaviour:
     pthread_create thread-exhaustion error — is a SKIP, not a
     failure: it does not count toward the drop bound. A watched
     chat is never dropped because the container was full.
+  - Region-wall protection: a poll that reads Gemini's
+    region-restriction wall (error_kind region_restricted) is
+    likewise a SKIP — the wall is an egress-region condition,
+    not a property of the chat, and it may clear on its own;
+    the chat stays watched and is never dropped for it.
   - Page-crash self-healing composes with the above: when a
     poll's state pass hits a crashed PAGE (TargetClosedError /
     "Page crashed"), the driver invalidates itself inside the
@@ -127,6 +132,8 @@ def _launch_skip_reason(exc: BaseException | None = None,
         return "capacity"
     if kind == "browser_crash":
         return "launch_failure"
+    if kind == "region_restricted":
+        return "region_restricted"
     if kind == "chat_unverified":
         return "chat_unverified"
     return None
@@ -371,10 +378,11 @@ class ChatWatcher:
     def _note_skip(self, key, entry, why: str) -> str:
         """A poll that could not run for environmental reasons
         (browser capacity reached, launch crashed / thread-
-        exhausted): reschedule without counting a failure and
+        exhausted, region wall): reschedule without counting a failure and
         without counting the poll — like the busy-lock skip, the
         chat simply waits for a better tick. Returns the outcome
-        name ("skipped_capacity" / "skipped_launch_failure")."""
+        name ("skipped_capacity" / "skipped_launch_failure" /
+        "skipped_region_restricted")."""
         entry["next_due"] = self._monotonic() + self.interval
         return f"skipped_{why}"
 

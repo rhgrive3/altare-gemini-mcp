@@ -53,6 +53,7 @@ ERROR_KINDS = (
     "browser_down",
     "browser_crash",
     "browser_capacity_reached",
+    "region_restricted",
     "chat_unverified",
     "disk_full",
     "network",
@@ -68,6 +69,7 @@ _HEALTH_TO_ERROR_KIND = {
     "generating": "ok",
     "usage_limit": "usage_limit",
     "logged_out": "logged_out",
+    "region_restricted": "region_restricted",
     "browser_down": "browser_down",
     "browser_crash": "browser_crash",
     "disk_full": "disk_full",
@@ -93,6 +95,7 @@ def error_kind_for_health(health_class: str | None,
 # from the driver) with a fixed meaning in the taxonomy.
 _EXCEPTION_NAME_KINDS = {
     "LoginRequired": "login_required",
+    "RegionRestricted": "region_restricted",
     "ModelUnverified": "model_unverified",
     "BrowserCapacityReached": "browser_capacity_reached",
     "ChatUnverified": "chat_unverified",
