@@ -1,12 +1,15 @@
-"""Approvals log: a small JSON file recording auto-approved dialogs.
+"""Approvals log: a small JSON file recording approved dialogs.
 
-Every time the auto-approve mechanism (see gemini_driver's
-_auto_approve_pass) clicks an approval button in the Gemini UI, one
-entry is appended here: {account, chat_id, button_text,
-dialog_text, matched_actions, at}. gemini_get_approvals reads
-this file, so the record of what was approved on the user's
-behalf is always auditable — and readable while every browser
-is down.
+Every time an approval button in the Gemini UI is clicked through
+this server — by the auto-approve mechanism (see gemini_driver's
+_auto_approve_pass) or by a human via gemini_approve (see
+pending_approvals.py) — one entry is appended here: {account,
+chat_id, button_text, dialog_text, matched_actions, actor, at}.
+The "actor" field says who approved: "auto" or "manual" (manual
+entries also carry the pending entry's approval_id).
+gemini_get_approvals reads this file, so the record of what was
+approved on the user's behalf is always auditable — and readable
+while every browser is down.
 
 Storage: one JSON file (env APPROVALS_FILE, default
 /data/approvals.json — under the Altare data folder, so it
@@ -89,18 +92,29 @@ class ApprovalsLog:
 
     def record(self, account: str | None, chat_id: str | None,
                button_text: str, dialog_text: str,
-               matched_actions=None) -> dict:
-        """Append one auto-approval entry and return it (the entry
+               matched_actions=None, actor: str = "auto",
+               approval_id: str | None = None) -> dict:
+        """Append one approval entry and return it (the entry
         carries its own "at" timestamp). matched_actions is the
         whitelist layer's record of which action words the dialog
         named (e.g. ["push", "実行"] or ["送信+プロンプト"]) —
-        empty for a generic ask that named none."""
+        empty for a generic ask that named none.
+
+        actor distinguishes WHO approved: "auto" (the driver's
+        auto-approve mechanism — the default, and what entries
+        recorded before this field existed mean) or "manual" (a
+        human approved a pending dialog through gemini_approve;
+        approval_id then carries the pending-approvals entry id
+        the approval came from)."""
         entry = {"account": account, "chat_id": chat_id,
                  "button_text": _trunc(button_text, MAX_BUTTON_CHARS),
                  "dialog_text": _trunc(dialog_text, MAX_DIALOG_CHARS),
                  "matched_actions": [str(word) for word
                                      in (matched_actions or [])][:10],
+                 "actor": str(actor or "auto"),
                  "at": time.time()}
+        if approval_id is not None:
+            entry["approval_id"] = str(approval_id)
         with self._lock:
             data = self._load()
             data["entries"].append(entry)
