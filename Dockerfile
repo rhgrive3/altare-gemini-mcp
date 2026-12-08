@@ -64,12 +64,24 @@ RUN pip install -r requirements.txt
 # Playwright base used to provide: without them Chrome renders CJK
 # (the Gemini UI is Japanese for these accounts) and Latin text as
 # tofu boxes in screenshots and the VNC handover.
+# The lib* packages are google-chrome-stable's Depends (taken from
+# the Chrome repo's Packages index, v159, 2026-12-09), pre-installed
+# in THIS layer so the Chrome layer below stays small: Altare's pull
+# died on a 222 MB layer, so no layer should approach that size. If a
+# future Chrome adds a dependency, its own install below still pulls
+# it — correctness holds, only the split point shifts.
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC \
         apt-get install -y --no-install-recommends \
         tigervnc-standalone-server \
         fonts-noto-cjk fonts-liberation \
         tzdata ca-certificates \
+        libasound2 libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 \
+        libcairo2 libcups2 libcurl3-gnutls libdbus-1-3 libexpat1 \
+        libgbm1 libglib2.0-0 libgtk-3-0 libnspr4 libnss3 \
+        libpango-1.0-0 libudev1 libvulkan1 libx11-6 libxcb1 \
+        libxcomposite1 libxdamage1 libxext6 libxfixes3 \
+        libxkbcommon0 libxrandr2 xdg-utils \
     && rm -rf /var/lib/apt/lists/*
 
 # Real Google Chrome (stable), from Google's official apt repo.
@@ -79,8 +91,9 @@ RUN apt-get update \
 # BOTH the headed handover and the headless driver: one profile dir
 # must never be shared between two different browser builds. There is
 # no bundled Chromium in this slim image (see the header), so Chrome
-# is the only browser — google-chrome-stable's Depends pull every
-# library it needs (libnss3, libgbm, libasound, cups, drm, xkb…).
+# is the only browser. Its library dependencies are pre-installed in
+# the apt layer above (keeping this layer small); the install below
+# pulls anything still missing.
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive \
         apt-get install -y --no-install-recommends \
