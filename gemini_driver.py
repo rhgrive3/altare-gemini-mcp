@@ -151,6 +151,27 @@ USAGE_LIMIT_MARKERS = (
     "利用上限に達し",
     "使用上限に達し",
 )
+# Visible-text markers of Gemini's region-restriction wall
+# ("Gemini is not available in your country"). The wall is served
+# on the Gemini app URL itself when Google judges the server's
+# egress region unsupported, and it fools every other detector on
+# the page: it is not a sign-in page (no account evidence either
+# way), not a usage limit, and not a dialog — yet fallback reads
+# that land on it report "unknown" forever. Detection is
+# deliberately conservative (fixture-calibrated to the real wall
+# copy): the JP wall sentence's own phrases — 「お住まいの国では」
+# AND 「ご利用いただけません」 — plus a "Gemini" mention must all
+# appear together, and the EN country-availability phrases
+# likewise require a "Gemini" mention on the same page — a chat
+# merely DISCUSSING countries or availability matches neither.
+REGION_WALL_JP_PHRASES = ("お住まいの国では", "ご利用いただけません")
+REGION_WALL_EN_PHRASES = (
+    "isn't available in your country",
+    "is not available in your country",
+    "not available in your country",
+    "isn't currently available in your country",
+    "is not currently available in your country",
+)
 # ---------------------------------------------------------------------------
 # Auto-approval of Gemini in-app approval prompts (AUTO_APPROVE).
 #
@@ -1174,6 +1195,16 @@ def _crash_guarded(fn):
 
 class LoginRequired(RuntimeError):
     """Raised when the persistent profile is not logged in to Google."""
+
+
+class RegionRestricted(RuntimeError):
+    """Raised when the page is Gemini's region-restriction wall
+    (\"Gemini is not available in your country\" — Google judging
+    the server's egress region unsupported). The wall proves
+    nothing about login, so operations that require a usable
+    Gemini page fail with this instead of a misleading
+    LoginRequired. Classified as error_kind \"region_restricted\"
+    (supervision taxonomy)."""
 
 
 class ChatUnverified(RuntimeError):
@@ -2278,8 +2309,10 @@ class GeminiDriver:
         if self._ctx is None:
             return {"browser": "down", "logged_in": None,
                     "login_mode": self._login_mode, "open_chats": [],
+                    "region_restricted": False, "pages": [],
                     "last_crash": self._last_crash}
         logged_in: bool | None = None
+        region_restricted = False
         try:
             page = await self._any_page()
             # Only a fresh, unregistered blank page may be initialized.
@@ -2288,13 +2321,16 @@ class GeminiDriver:
                     s.page is page for s in self._chats.values()):
                 await page.goto(GEMINI_APP, wait_until="domcontentloaded",
                                 timeout=30_000)
-            logged_in = await self._detect_login(page)
+            login_state = await self._login_state(page)
+            region_restricted = login_state == "region_restricted"
+            logged_in = (None if region_restricted else login_state)
         except Exception as exc:  # noqa: BLE001
             if is_page_crash_error(exc):
                 await self._invalidate_after_crash(exc)
                 return {"browser": "down", "logged_in": None,
                         "login_mode": self._login_mode,
                         "open_chats": [],
+                        "region_restricted": False, "pages": [],
                         "last_crash": self._last_crash}
             logged_in = None
         return {
@@ -2303,18 +2339,51 @@ class GeminiDriver:
             "login_mode": self._login_mode,
             "profile_dir": self.profile_dir,
             "open_chats": sorted(self._chats.keys()),
+            "region_restricted": region_restricted,
+            "pages": await self._pages_info(),
             "last_crash": self._last_crash,
         }
+
+    async def _login_state(self, page: Page) -> bool | str | None:
+        """Login detection that also recognises the region wall:
+        True / False / None exactly as _detect_login, or the
+        string \"region_restricted\" when the page IS the wall.
+        The wall proves nothing about login — it must never be
+        read as logged_in=False (its sign-in affordances are not
+        evidence) nor as a dialog/logout by any consumer."""
+        if await self._page_shows_region_wall(page):
+            return "region_restricted"
+        return await self._detect_login(page)
 
     async def _login_state_on_current_page(self) -> bool | None:
         """Login detection on whatever page is currently open,
         WITHOUT navigating (unlike status(), which loads the app
-        page first). None when the page offers no evidence."""
+        page first). None when the page offers no evidence — a
+        region-wall page included (the wall is not a logout)."""
         try:
             page = await self._any_page()
-            return await self._detect_login(page)
+            state = await self._login_state(page)
+            return None if state == "region_restricted" else state
         except Exception:  # noqa: BLE001 - unknown is a valid answer
             return None
+
+    async def _pages_info(self) -> list[dict]:
+        """Every open tab of this account's context, as
+        {url, region_wall} — session-comparison diagnostics:
+        two MCP clients connected to this same server can verify
+        they are looking at the same browsers, tab for tab.
+        Read-only; an unreadable page reports region_wall False
+        (no evidence is not a wall)."""
+        if self._ctx is None:
+            return []
+        out = []
+        for page in self._ctx.pages:
+            if page.is_closed():
+                continue
+            out.append({"url": page.url,
+                        "region_wall":
+                            await self._page_shows_region_wall(page)})
+        return out
 
     async def snapshot(self) -> dict:
         """status()-shaped summary WITHOUT navigating anywhere: the
@@ -2330,12 +2399,14 @@ class GeminiDriver:
             return {"browser": "down", "logged_in": None,
                     "login_mode": self._login_mode,
                     "profile_dir": self.profile_dir, "open_chats": [],
+                    "pages": [],
                     "last_crash": self._last_crash}
         return {"browser": "up",
                 "logged_in": await self._login_state_on_current_page(),
                 "login_mode": self._login_mode,
                 "profile_dir": self.profile_dir,
                 "open_chats": sorted(self._chats.keys()),
+                "pages": await self._pages_info(),
                 "last_crash": self._last_crash}
 
     async def overview(self) -> dict:
@@ -2389,14 +2460,37 @@ class GeminiDriver:
         return any(marker in lowered for marker in USAGE_LIMIT_MARKERS)
 
     @staticmethod
+    def _text_shows_region_wall(text: str) -> bool:
+        """True when page text IS Gemini's region-restriction
+        wall. Conservative by design (see REGION_WALL_* notes):
+        the JP wall sentence's phrases (「お住まいの国では」 +
+        「ご利用いただけません」) require a \"Gemini\" mention on
+        the same page, and so do the EN country-availability
+        phrases — a conversation merely discussing countries
+        matches neither. Pure — fixture-tested."""
+        if not text:
+            return False
+        if "Gemini" in text and all(
+                phrase in text for phrase in REGION_WALL_JP_PHRASES):
+            return True
+        lowered = text.lower()
+        if "gemini" not in lowered:
+            return False
+        return any(phrase in lowered
+                   for phrase in REGION_WALL_EN_PHRASES)
+
+    @staticmethod
     def _classify_health(facts: dict) -> str:
         """Map gathered page facts to one health class:
-        browser_down / browser_crash / usage_limit / logged_out /
-        generating / ok / unknown. Pure — fixture-tested.
-        Precedence: a dead browser beats everything; a usage-limit
-        banner beats logged_out (the banner is the actionable
-        fact); logged_out beats generating (a signed-out page's
-        Stop button is not a generation); generating beats ok.
+        browser_down / browser_crash / region_restricted /
+        usage_limit / logged_out / generating / ok / unknown.
+        Pure — fixture-tested. Precedence: a dead browser beats
+        everything; the region wall beats every page-content
+        class (a walled page's sign-in affordances and buttons
+        are meaningless — the wall proves nothing about login);
+        a usage-limit banner beats logged_out (the banner is the
+        actionable fact); logged_out beats generating (a signed-out
+        page's Stop button is not a generation); generating beats ok.
         ("browser_crash" is the supervision taxonomy's name —
         error_kind aligns 1:1 for every class but "generating",
         which maps to error_kind "ok".)"""
@@ -2404,6 +2498,8 @@ class GeminiDriver:
             return "browser_down"
         if not facts.get("page_alive"):
             return "browser_crash"
+        if facts.get("region_wall"):
+            return "region_restricted"
         if facts.get("usage_limit"):
             return "usage_limit"
         if facts.get("logged_in") is False:
@@ -2445,10 +2541,11 @@ class GeminiDriver:
                                else "browser_down"),
                     "browser": "down",
                     "logged_in": None, "generating": False,
-                    "usage_limit_detected": False, **base}
+                    "usage_limit_detected": False,
+                    "region_restricted": False, **base}
         facts: dict = {"browser_up": True, "page_alive": False,
-                       "usage_limit": False, "logged_in": None,
-                       "generating": False}
+                       "usage_limit": False, "region_wall": False,
+                       "logged_in": None, "generating": False}
         try:
             page = await self._any_page()
             await page.evaluate("() => 1")
@@ -2465,21 +2562,34 @@ class GeminiDriver:
                         "last_crash": self._last_crash}
                 return {"health": "browser_crash", "browser": "down",
                         "logged_in": None, "generating": False,
-                        "usage_limit_detected": False, **base}
+                        "usage_limit_detected": False,
+                        "region_restricted": False, **base}
             return {"health": "browser_crash", "browser": "up",
                     "logged_in": None, "generating": False,
-                    "usage_limit_detected": False, **base}
-        try:
-            facts["logged_in"] = await self._detect_login(page)
-        except Exception:  # noqa: BLE001 - unknown is a valid answer
-            facts["logged_in"] = None
+                    "usage_limit_detected": False,
+                    "region_restricted": False, **base}
+        # Page text first: the region wall and the usage-limit
+        # banner both live there, and the wall decides whether
+        # login detection means anything at all on this page.
+        text = ""
         try:
             text = await page.evaluate(
                 "() => (document.body && document.body.innerText) "
                 "|| ''")
-            facts["usage_limit"] = self._text_shows_usage_limit(text)
         except Exception:  # noqa: BLE001
             pass
+        facts["usage_limit"] = self._text_shows_usage_limit(text)
+        facts["region_wall"] = self._text_shows_region_wall(text)
+        if facts["region_wall"]:
+            # The wall proves nothing about login — its sign-in
+            # affordances (or their absence) are not evidence.
+            # logged_in stays None; the class is region_restricted.
+            facts["logged_in"] = None
+        else:
+            try:
+                facts["logged_in"] = await self._detect_login(page)
+            except Exception:  # noqa: BLE001 - unknown is valid
+                facts["logged_in"] = None
         try:
             generating = await self._is_generating(page)
             if not generating:
@@ -2494,7 +2604,8 @@ class GeminiDriver:
         return {"health": self._classify_health(facts),
                 "browser": "up", "logged_in": facts["logged_in"],
                 "generating": facts["generating"],
-                "usage_limit_detected": facts["usage_limit"], **base}
+                "usage_limit_detected": facts["usage_limit"],
+                "region_restricted": facts["region_wall"], **base}
 
     @_crash_guarded
     async def get_user_messages(self, chat_id: str) -> list[str]:
@@ -2828,14 +2939,93 @@ class GeminiDriver:
     # -- helpers -----------------------------------------------------------
 
     async def _any_page(self) -> Page:
+        """The driver's fallback page for whole-browser reads
+        (health, status, page_info, login detection).
+
+        Selection order — NOT blindly pages[0]: a stale tab can
+        outlive the page everyone actually means. Live incident
+        (2026-12-08): a tab holding Gemini's region-restriction
+        wall sat at pages[0] while a healthy Gemini tab was open;
+        every fallback read kept seeing the wall and reporting
+        \"unknown\", and the wall tab also wasted PID headroom.
+          (a) a page registered to an open chat session;
+          (b) a Gemini page that is NOT showing the region wall —
+              unregistered wall tabs seen on the way are closed
+              once a healthy page is found (stale wall tabs are
+              pure PID cost);
+          (c) when the wall is all there is, the wall page
+              itself — callers must be able to CLASSIFY it
+              (health reads region_restricted off it), so it is
+              never closed out from under them;
+          (d) the first remaining page, as a last resort.
+        During the login handover the headed browser belongs to
+        the user's VNC session: legacy first-page behaviour, no
+        probing, no closing."""
         assert self._ctx is not None
-        if self._ctx.pages:
-            page = self._ctx.pages[0]
+        pages = [p for p in self._ctx.pages if not p.is_closed()]
+        if not pages:
+            page = await self._ctx.new_page()
             self._watch_page(page)
             return page
-        page = await self._ctx.new_page()
+        if self._login_mode:
+            page = pages[0]
+            self._watch_page(page)
+            return page
+        registered = {id(s.page) for s in self._chats.values()}
+        for page in pages:
+            if id(page) in registered:
+                self._watch_page(page)
+                return page
+        walls: list[Page] = []
+        for page in pages:
+            if page.is_closed():
+                continue
+            if (page.url or "").startswith(GEMINI_BASE):
+                if await self._page_shows_region_wall(page):
+                    walls.append(page)
+                    continue
+                for wall in walls:
+                    await self._close_stale_wall_page(wall)
+                self._watch_page(page)
+                return page
+        if walls:
+            page = walls[0]
+            self._watch_page(page)
+            return page
+        page = pages[0]
         self._watch_page(page)
         return page
+
+    async def _page_shows_region_wall(self, page: Page) -> bool:
+        """True only when the page's visible text positively
+        matches the region-restriction wall (see
+        _text_shows_region_wall). An unreadable page proves
+        nothing — False, never a guess."""
+        try:
+            text = await page.evaluate(
+                "() => (document.body && document.body.innerText) "
+                "|| ''")
+        except Exception:  # noqa: BLE001 - no evidence
+            return False
+        return self._text_shows_region_wall(text or "")
+
+    async def _close_stale_wall_page(self, page: Page) -> None:
+        """Close a page positively identified as a stale
+        region-wall tab. NEVER closes a page registered to a chat
+        session, and never anything during the login handover
+        (the handover owns its browser). Best-effort: a failed
+        close changes nothing — the page is simply skipped as a
+        fallback candidate again next time."""
+        if self._login_mode:
+            return
+        if any(s.page is page for s in self._chats.values()):
+            return
+        try:
+            await page.close()
+            print(f"[region-wall] closed stale wall tab on "
+                  f"{self.account_label or 'default'}", flush=True)
+        except Exception:  # noqa: BLE001 - best-effort hygiene
+            pass
 
     async def _any_visible(self, page: Page, selector: str) -> bool:
         """True only if at least one match of `selector` is visible.
@@ -2924,6 +3114,15 @@ class GeminiDriver:
         return await self._detect_login_once(page)
 
     async def _require_login(self, page: Page) -> None:
+        if await self._page_shows_region_wall(page):
+            raise RegionRestricted(
+                "Gemini is showing its region-restriction wall "
+                "(\"not available in your country\") for this "
+                "account's browser — Google is judging the "
+                "server's egress region unsupported. The wall "
+                "proves nothing about login; retry later or from "
+                "a different egress."
+            )
         state = await self._detect_login(page)
         if state is True:
             return
@@ -3797,7 +3996,12 @@ class GeminiDriver:
         if approval["pending_dialog"] is not None or approval["clicked"]:
             result["state"] = result["task_state"] = "generating"
         elif result["state"] == "unknown" and chat_id != "new":
-            result["error_kind"] = "chat_unverified"
+            # An unreadable chat page may be the region wall, not
+            # an unverifiable chat: the wall is its own class.
+            if await self._page_shows_region_wall(page):
+                result["error_kind"] = "region_restricted"
+            else:
+                result["error_kind"] = "chat_unverified"
         return result
 
     # -- auto-approval of in-app approval prompts ---------------------
