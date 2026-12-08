@@ -7,7 +7,7 @@ turns it into the usual Authorization header. Checks:
   2. POST /mcp initialize, wrong ?token=              -> 401
   3. POST /mcp initialize, no token at all            -> 401
   4. POST /mcp initialize, bearer header              -> 200
-  5. tools/list with header auth                      -> 16 tools
+  5. tools/list with header auth                      -> 17 tools
 
 Run with a python that has fastmcp + playwright + httpx installed:
     python3 tests/test_query_token_auth.py
@@ -79,7 +79,7 @@ def main():
         session_id = r.headers.get("mcp-session-id")
         check("session id issued", bool(session_id), True)
 
-        # 5. tools/list with header auth -> all 16 tools.
+        # 5. tools/list with header auth -> all 17 tools.
         session_headers = {**AUTH_HEADERS, "mcp-session-id": session_id}
         client.post("/mcp",
                     json={"jsonrpc": "2.0",
@@ -91,7 +91,7 @@ def main():
                         headers=session_headers)
         check("tools/list status", r.status_code, 200)
         tools = _result_payload(r)["result"]["tools"]
-        check("tools/list count", len(tools), 16)
+        check("tools/list count", len(tools), 17)
 
     print("all query-token auth checks passed")
 

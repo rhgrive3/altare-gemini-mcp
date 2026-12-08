@@ -18,8 +18,9 @@ MCP client ──HTTPS──▶ Altare Docker App  https://<app>.go.altare.globa
                         │  FastMCP (Streamable HTTP, bearer auth)
                         │  server.py  ── tools ──▶  gemini_driver.py
                         │                              │ Playwright
-                        │                     persistent Chromium
-                        │                     profile in /data/profile
+                        │              one persistent Chromium per account
+                        │              default: /data/profile (legacy dir)
+                        │              <label>: /data/profiles/<label>
                         └────────────  /data = Altare data folder
                                        (survives redeploys)
 ```
@@ -27,9 +28,12 @@ MCP client ──HTTPS──▶ Altare Docker App  https://<app>.go.altare.globa
 - One Altare **Docker App** (chosen over a Sandbox: the app's port + HTTPS
   address are included, while a Sandbox extra port costs bolts — and this
   project must consume **zero bolts**).
-- One Chromium, one persistent context, one `Page` per Gemini chat.
-  A single global lock serialises sends so parallel tool calls can't fight
-  over the UI.
+- One Chromium per Google account, one persistent context per account,
+  one `Page` per Gemini chat. A single global lock per account
+  serialises sends so parallel tool calls can't fight over the UI.
+  Accounts are operated through a driver registry (see
+  "Multiple Google accounts" below); browsers launch lazily, only on
+  first use of their account.
 - Altare apps stay online 24/7 with no idle sleep, so no keep-alive tricks.
 
 ## Files
@@ -43,22 +47,39 @@ MCP client ──HTTPS──▶ Altare Docker App  https://<app>.go.altare.globa
 
 ## Tools
 
-`gemini_send_prompt(chat_id|"new", text, task_mode, model="Neon")`,
-`gemini_get_state(chat_id)`, `gemini_new_chat()`, `gemini_list_chats()`,
-`gemini_switch_chat(chat_id)`, `gemini_upload_file(chat_id, path)`,
-`gemini_download_latest(chat_id)` *(stub — lists links only)*,
-`gemini_screenshot(chat_id)`, `gemini_stop(chat_id)`,
-`browser_status()`, `browser_recover()`, `browser_screenshot()`,
-`browser_page_info()`, `browser_probe(selector|text, chat_id)`,
-`browser_login_start()`, `browser_login_done()`
-(16 tools).
+Every tool below takes an optional `account` label (default
+`"default"`) selecting which Google account it operates on — see
+"Multiple Google accounts".
+
+`gemini_send_prompt(chat_id|"new", text, task_mode, model="Neon", account)`,
+`gemini_get_state(chat_id, account)`, `gemini_new_chat(account)`,
+`gemini_list_chats(account)`, `gemini_switch_chat(chat_id, account)`,
+`gemini_upload_file(chat_id, path, account)`,
+`gemini_download_latest(chat_id, account)` *(stub — lists links only)*,
+`gemini_screenshot(chat_id, account)`, `gemini_stop(chat_id, account)`,
+`browser_status()`, `accounts_overview()`, `browser_recover(account)`,
+`browser_screenshot(account)`, `browser_page_info(account)`,
+`browser_probe(selector|text, chat_id, account)`,
+`browser_login_start(account)`, `browser_login_done(account)`
+(17 tools).
+
+`browser_status()` keeps its historical shape — the top-level fields
+describe the **default** account — and adds an `accounts` map with a
+status snapshot per known account. `accounts_overview()` is the
+cross-account dashboard: one call returns, for every known account,
+`{account, browser, logged_in, open_chats: [{chat_id, state}]}` so a
+client can see which accounts are logged in and which chats have
+finished generating (replies waiting). It is read-only: accounts
+whose browser is down are reported from disk state only, and no
+browser is launched to build it.
 
 ## Environment variables
 
 | Var | Required | Default | Meaning |
 | --- | --- | --- | --- |
 | `MCP_TOKEN` | yes | — | Bearer token for the MCP endpoint. Generate a long random value; set it in the Altare console (stored encrypted). |
-| `PROFILE_DIR` | no | `/data/profile` | Playwright persistent profile. **Must be inside the data folder.** |
+| `PROFILE_DIR` | no | `/data/profile` | Legacy single-account profile. It is adopted in place as the **default** account's profile (never copied), so the existing login is preserved. **Must be inside the data folder.** |
+| `ACCOUNTS_DIR` | no | `/data/profiles` | Base dir for per-account profiles: account `<label>` lives at `ACCOUNTS_DIR/<label>` (the default account uses it only once `ACCOUNTS_DIR/default` exists — until then it resolves to `PROFILE_DIR`). **Must be inside the data folder.** |
 | `UPLOAD_DIR` | no | `/data/files` | Only files under here can be attached via `gemini_upload_file`. |
 | `PORT` | no | `8000` | Listen port (Altare injects its own for Docker Apps). |
 | `HEADLESS` | no | `1` | `0` = headed mode for the login handover (with noVNC, below). |
@@ -81,12 +102,15 @@ MCP client ──HTTPS──▶ Altare Docker App  https://<app>.go.altare.globa
 
 The profile starts empty and **automation never types Google credentials**.
 First login (and any re-login) is a human handover, implemented in the
-server itself:
+server itself. The steps are per account: pass the account label to
+both calls (omit it for the default account). Only one account can be
+in login mode at a time — the VNC screen is single — so finish one
+handover before starting another.
 
-1. Call the MCP tool `browser_login_start()`. The headless browser stops
-   (releasing the profile lock), Xvnc (TigerVNC) starts, and Chromium
-   relaunches **headed** on the same persistent profile, open on the
-   Gemini app.
+1. Call the MCP tool `browser_login_start(account)`. That account's
+   headless browser stops (releasing its profile lock), Xvnc
+   (TigerVNC) starts, and Chromium relaunches **headed** on that
+   account's persistent profile, open on the Gemini app.
 2. Open `https://<app>.go.altare.global/vnc/?token=<MCP_TOKEN>&path=vnc/websockify&autoconnect=true`
    in any browser. `/vnc/` serves the full noVNC client (toolbar,
    extra keys, on-screen keyboard — the minimal lite client remains at
@@ -95,9 +119,9 @@ server itself:
    the WebSocket relay at `/vnc/websockify` on the same port. Log in to Google interactively —
    Google may challenge (device verification, "Verify it's you"); that
    is exactly why this step is manual.
-3. Call `browser_login_done()`. The headed browser and the VNC stack
-   stop, the normal headless browser relaunches on the same profile,
-   and the tool returns the new `browser_status`.
+3. Call `browser_login_done(account)`. The headed browser and the
+   VNC stack stop, the normal headless browser relaunches on the
+   same profile, and the tool returns the new `browser_status`.
 
 Security notes:
 
@@ -133,6 +157,38 @@ Note: automating a consumer web UI sits in a grey area of Google's terms;
 this is for the account owner's own use, at their own risk, at human-like
 volume. See `research.md`.
 
+## Multiple Google accounts
+
+The server can operate Gemini under several Google accounts,
+selectable per tool call via the `account` parameter:
+
+- **Labels.** An account is a short label: `default`, or an
+  operator-chosen name like `work` / `alt-2`. Labels are lowercased
+  and must match `[a-z0-9][a-z0-9_-]*`; anything else (including
+  path traversal) is rejected.
+- **Profiles.** Each account has its own persistent profile dir:
+  `ACCOUNTS_DIR/<label>` (`/data/profiles/<label>` by default). The
+  **default account is special**: while the legacy `PROFILE_DIR`
+  (`/data/profile`) exists and `ACCOUNTS_DIR/default` does not, the
+  default account resolves to the legacy dir — the original
+  single-account login is adopted in place, never copied, so
+  upgrading loses nothing.
+- **Chat state is per account.** A `chat_id` only exists inside its
+  own account; passing one account's id with another `account` label
+  will not find that chat.
+- **Per-account login.** Log each account in separately with the
+  noVNC handover above: `browser_login_start(account="work")` →
+  log in through `/vnc/` → `browser_login_done(account="work")`.
+  Only one handover runs at a time (single VNC screen); other
+  accounts' browsers keep running meanwhile.
+- **RAM.** The container has 4 GiB total. Browsers launch
+  **lazily** — an account's Chromium starts only on its first real
+  operation, never all at once — and each running browser costs
+  roughly 0.5–1 GiB. Two or three accounts in parallel are fine;
+  a dozen are not. `accounts_overview()` and `browser_status()`
+  never launch a browser just to report state, and restarting the
+  app releases all browsers (profiles/logins persist on disk).
+
 ## Connecting from ChatGPT
 
 ChatGPT's custom-MCP registration UI offers only **"No authentication"**
@@ -164,10 +220,11 @@ the URL.
   is unconfirmed; `set_task_mode` reports a warning instead of faking
   success when the control isn't found.
 - `gemini_download_latest` is a stub (link listing only).
-- One browser context = one Google account. Multi-account is out of scope.
-- 4 GiB RAM fits one Chromium + this server comfortably, but many parallel
-  chat pages will pressure memory; the driver keeps one page per chat id —
-  close unused chats (restart via `browser_recover`) if memory grows.
+- 4 GiB RAM fits the server plus a few account browsers; each
+  running account's Chromium costs roughly 0.5–1 GiB (see
+  "Multiple Google accounts"). The driver keeps one page per chat
+  id per account — restart via `browser_recover(account)` if an
+  account's memory grows.
 - Redeploying the Docker image wipes everything outside `/data`.
   Altare sandbox/app restarts keep `/data` (the data folder).
 - Screenshots return base64 JSON, not MCP image content blocks (portable

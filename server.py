@@ -19,18 +19,30 @@ every request, it just travels in the URL instead of a header.)
 
 Env vars:
   MCP_TOKEN    (required) bearer token for the MCP endpoint
-  PROFILE_DIR  Playwright persistent profile dir (default /data/profile)
+  PROFILE_DIR  Legacy single-account profile dir (default /data/profile);
+               it is adopted in place as the "default" account's profile
+  ACCOUNTS_DIR Base dir for per-account profiles (default /data/profiles);
+               account <label> lives at ACCOUNTS_DIR/<label> (except
+               "default", which resolves to PROFILE_DIR while that dir
+               exists — see gemini_driver.resolve_profile_dir)
   PORT         listen port (default 8000; Altare injects its own)
   HEADLESS     "1" (default) or "0" for the headed/noVNC handover mode
   UPLOAD_DIR   where gemini_upload_file may read files from (default /data/files)
   NOVNC_DIR    noVNC static files (default /opt/novnc, baked into the image)
 
-Login handover: browser_login_start() puts the driver into a headed
-mode under TigerVNC's Xvnc (localhost only, no VNC password). The noVNC
-web client is served on this same port at /vnc/ and the VNC stream is
-relayed over a WebSocket at /vnc/websockify — both gated by MCP_TOKEN
-(query param, bearer header, or the cookie set by the /vnc/ page).
+Login handover: browser_login_start(account) puts THAT account's
+driver into a headed mode under TigerVNC's Xvnc (localhost only, no
+VNC password). The VNC stack is single, so only one account can be
+in login mode at a time. The noVNC web client is served on this same
+port at /vnc/ and the VNC stream is relayed over a WebSocket at
+/vnc/websockify — both gated by MCP_TOKEN (query param, bearer
+header, or the cookie set by the /vnc/ page).
 See README "Getting the Google login into the profile".
+
+Multi-account: every Gemini/browser tool takes an optional `account`
+label (default "default") and is routed to that account's own
+driver/profile by DriverRegistry. Browsers launch lazily, on first
+use of their account only.
 """
 
 from __future__ import annotations
@@ -50,13 +62,19 @@ from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse
 from starlette.routing import WebSocketRoute
 from starlette.websockets import WebSocket
 
-from gemini_driver import GeminiDriver, LoginRequired
+from gemini_driver import (
+    DriverRegistry,
+    GeminiDriver,
+    LoginRequired,
+    sanitize_account_label,
+)
 
 TOKEN = os.environ.get("MCP_TOKEN", "")
 if not TOKEN:
     raise SystemExit("MCP_TOKEN env var is required")
 
 PROFILE_DIR = os.environ.get("PROFILE_DIR", "/data/profile")
+ACCOUNTS_DIR = os.environ.get("ACCOUNTS_DIR", "/data/profiles")
 UPLOAD_DIR = os.environ.get("UPLOAD_DIR", "/data/files")
 PORT = int(os.environ.get("PORT", "8000"))
 HEADLESS = os.environ.get("HEADLESS", "1") != "0"
@@ -70,7 +88,13 @@ verifier = StaticTokenVerifier(
 )
 
 mcp = FastMCP("gemini-remote", auth=verifier)
-driver = GeminiDriver(profile_dir=PROFILE_DIR, headless=HEADLESS)
+registry = DriverRegistry(accounts_dir=ACCOUNTS_DIR,
+                          legacy_profile_dir=PROFILE_DIR,
+                          headless=HEADLESS)
+# Back-compat alias: the default account's driver (created, NOT
+# launched). Everything else should go through the registry with an
+# explicit account label.
+driver = registry.get("default")
 
 
 def _err(exc: Exception) -> dict:
@@ -83,69 +107,113 @@ def _err(exc: Exception) -> dict:
 
 @mcp.tool
 async def browser_status() -> dict:
-    """Report browser up/down, Gemini login state, and open chats."""
+    """Report browser up/down, Gemini login state, and open chats.
+
+    The top-level fields are the DEFAULT account's status (the
+    historical shape of this tool). "accounts" maps every known
+    account label to its own status snapshot; accounts whose
+    browser is down are reported from disk state only — nothing is
+    launched just to build this report."""
     try:
-        return await driver.status()
+        result = await registry.get("default").status()
+        accounts = {}
+        for label in registry.known_labels():
+            if label == "default":
+                accounts[label] = result
+            else:
+                accounts[label] = await registry.snapshot(label)
+        return {**result, "accounts": accounts}
     except Exception as exc:  # noqa: BLE001 - surface, don't crash the tool
         return _err(exc)
 
 
 @mcp.tool
-async def browser_recover() -> dict:
-    """Restart the Chromium context (same persistent profile) and report status."""
+async def accounts_overview() -> dict:
+    """One-call dashboard across ALL accounts: for every known
+    account, {account, browser: "up"/"down", logged_in:
+    true/false/null, open_chats: [{chat_id, state:
+    "generating"/"finished"/"unknown"}]} — which accounts are
+    logged in, and which chats have finished generating (replies
+    waiting), without querying account by account.
+
+    Read-only and RAM-friendly: accounts whose browser is down are
+    reported from disk state only (logged_in null, no chat states);
+    no browser is launched to build this overview. For running
+    accounts each open chat's state is read from its live page."""
     try:
-        return await driver.recover()
+        return await registry.overview()
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
 
 @mcp.tool
-async def browser_login_start() -> dict:
-    """Start the Google-login handover: stop the headless browser,
-    start Xvnc (TigerVNC, localhost only), and relaunch Chromium HEADED
-    on the same persistent profile, open on the Gemini app.
+async def browser_recover(account: str = "default") -> dict:
+    """Restart one account's Chromium context (same persistent
+    profile) and report its status."""
+    try:
+        label = sanitize_account_label(account)
+        result = await registry.get(label).recover()
+        return {"account": label, **result}
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+
+
+@mcp.tool
+async def browser_login_start(account: str = "default") -> dict:
+    """Start the Google-login handover for ONE account: stop that
+    account's headless browser, start Xvnc (TigerVNC, localhost
+    only), and relaunch Chromium HEADED on that account's persistent
+    profile, open on the Gemini app.
 
     Then open /vnc/ on this server (with the MCP token) in a browser
-    and log in to Google interactively — automation never types Google
-    credentials. Finish with browser_login_done()."""
+    and log in to Google interactively — automation never types
+    Google credentials. Finish with browser_login_done(account).
+
+    Only ONE account can be in login mode at a time (the VNC screen
+    is single); starting a second handover is an error."""
     try:
-        return await driver.login_start()
+        return await registry.login_start(account)
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
 
 @mcp.tool
-async def browser_login_done() -> dict:
-    """End the login handover: close the headed browser, stop the VNC
-    stack, relaunch the normal headless browser on the same profile,
-    and return browser_status."""
+async def browser_login_done(account: str = "default") -> dict:
+    """End the login handover for the account that started it: close
+    its headed browser, stop the VNC stack, relaunch its normal
+    headless browser on the same profile, and return its
+    browser_status."""
     try:
-        return await driver.login_done()
+        return await registry.login_done(account)
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
 
 @mcp.tool
-async def browser_screenshot() -> Image | dict:
-    """Screenshot of the browser's current/main page — whatever is open
-    right now, no chat required. Launches the browser if it is down.
-    Returns PNG image content (or an error dict)."""
+async def browser_screenshot(account: str = "default") -> Image | dict:
+    """Screenshot of one account's current/main browser page —
+    whatever is open right now, no chat required. Launches that
+    account's browser if it is down. Returns PNG image content
+    (or an error dict)."""
     try:
-        png = await driver.main_screenshot()
+        png = await registry.get(account).main_screenshot()
         return Image(data=png, format="png")
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
 
 @mcp.tool
-async def browser_page_info() -> dict:
-    """Describe the browser's current/main page, for selector
-    calibration: {url, title, visible_text_sample (first ~2000 chars of
-    visible text), elements (up to ~60 visible buttons/links/inputs with
-    text / aria-label / placeholder)}. Launches the browser if it is
-    down. No chat required — works on the logged-out landing page."""
+async def browser_page_info(account: str = "default") -> dict:
+    """Describe one account's current/main browser page, for
+    selector calibration: {url, title, visible_text_sample (first
+    ~2000 chars of visible text), elements (up to ~60 visible
+    buttons/links/inputs with text / aria-label / placeholder)}.
+    Launches that account's browser if it is down. No chat required
+    — works on the logged-out landing page."""
     try:
-        return await driver.page_info()
+        label = sanitize_account_label(account)
+        result = await registry.get(label).page_info()
+        return {"account": label, **result}
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
@@ -153,21 +221,24 @@ async def browser_page_info() -> dict:
 @mcp.tool
 async def browser_probe(selector: str = "", text: str = "",
                         contains: bool = False, chat_id: str = "",
-                        limit: int = 20) -> dict:
+                        limit: int = 20,
+                        account: str = "default") -> dict:
     """Generic live-DOM diagnostic for selector calibration.
 
     Finds elements by CSS `selector`, or by visible `text` (exact
-    match, or substring when `contains` is true), on the current main
-    page — or on the page for `chat_id` when given. Returns each
-    match's tag, role, class, aria-label / aria-selected /
-    aria-pressed, text, bounding rect, visibility, and an outerHTML
-    snippet. Use this to see what an element on the live page really
-    is before trusting a selector."""
+    match, or substring when `contains` is true), on the account's
+    current main page — or on the page for `chat_id` (in that
+    account) when given. Returns each match's tag, role, class,
+    aria-label / aria-selected / aria-pressed, text, bounding rect,
+    visibility, and an outerHTML snippet. Use this to see what an
+    element on the live page really is before trusting a selector."""
     try:
-        return await driver.probe(
+        label = sanitize_account_label(account)
+        result = await registry.get(label).probe(
             selector=selector or None, text=text or None,
             contains=contains, chat_id=chat_id or None,
             limit=limit)
+        return {"account": label, **result}
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
@@ -177,11 +248,13 @@ async def browser_probe(selector: str = "", text: str = "",
 # ---------------------------------------------------------------------------
 
 @mcp.tool
-async def gemini_new_chat() -> dict:
-    """Open a fresh Gemini chat. Returns its URL; chat_id is assigned by
-    Gemini after the first prompt is sent."""
+async def gemini_new_chat(account: str = "default") -> dict:
+    """Open a fresh Gemini chat in one account. Returns its URL;
+    chat_id is assigned by Gemini after the first prompt is sent."""
     try:
-        return await driver.new_chat()
+        label = sanitize_account_label(account)
+        result = await registry.get(label).new_chat()
+        return {"account": label, **result}
     except LoginRequired as exc:
         return _err(exc)
     except Exception as exc:  # noqa: BLE001
@@ -189,19 +262,27 @@ async def gemini_new_chat() -> dict:
 
 
 @mcp.tool
-async def gemini_list_chats() -> dict:
-    """List chats from the Gemini side navigation plus locally open chats."""
+async def gemini_list_chats(account: str = "default") -> dict:
+    """List chats from one account's Gemini side navigation plus its
+    locally open chats. Chat ids are per-account: an id from one
+    account means nothing in another."""
     try:
-        return await driver.list_chats()
+        label = sanitize_account_label(account)
+        result = await registry.get(label).list_chats()
+        return {"account": label, **result}
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
 
 @mcp.tool
-async def gemini_switch_chat(chat_id: str) -> dict:
-    """Open (or focus) the page for an existing chat id."""
+async def gemini_switch_chat(chat_id: str,
+                             account: str = "default") -> dict:
+    """Open (or focus) the page for an existing chat id in one
+    account."""
     try:
-        return await driver.switch_chat(chat_id)
+        label = sanitize_account_label(account)
+        result = await registry.get(label).switch_chat(chat_id)
+        return {"account": label, **result}
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
@@ -209,10 +290,12 @@ async def gemini_switch_chat(chat_id: str) -> dict:
 @mcp.tool
 async def gemini_send_prompt(chat_id: str, text: str,
                              task_mode: bool = False,
-                             model: str = "Neon") -> dict:
-    """Send a prompt to a chat.
+                             model: str = "Neon",
+                             account: str = "default") -> dict:
+    """Send a prompt to a chat in one account.
 
-    chat_id: an existing Gemini chat id, or "new" for a fresh chat.
+    chat_id: an existing Gemini chat id (in THIS account), or "new"
+    for a fresh chat.
     task_mode: ask the driver to enable Gemini Task mode first. The
                driver verifies the toggle's selection state before
                and after clicking and reports task_mode=None (with
@@ -222,8 +305,10 @@ async def gemini_send_prompt(chat_id: str, text: str,
     Returns the resolved chat_id and state ("generating" right after send).
     """
     try:
-        return await driver.send_prompt(
+        label = sanitize_account_label(account)
+        result = await registry.get(label).send_prompt(
             chat_id, text, task_mode=task_mode, model=model or None)
+        return {"account": label, **result}
     except LoginRequired as exc:
         return _err(exc)
     except Exception as exc:  # noqa: BLE001
@@ -231,55 +316,71 @@ async def gemini_send_prompt(chat_id: str, text: str,
 
 
 @mcp.tool
-async def gemini_get_state(chat_id: str) -> dict:
-    """Return generating/finished state and the latest reply text of a chat."""
+async def gemini_get_state(chat_id: str,
+                           account: str = "default") -> dict:
+    """Return generating/finished state and the latest reply text of
+    a chat in one account."""
     try:
-        return await driver.get_state(chat_id)
+        label = sanitize_account_label(account)
+        result = await registry.get(label).get_state(chat_id)
+        return {"account": label, **result}
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
 
 @mcp.tool
-async def gemini_stop(chat_id: str) -> dict:
-    """Stop an in-progress generation in a chat."""
+async def gemini_stop(chat_id: str, account: str = "default") -> dict:
+    """Stop an in-progress generation in a chat in one account."""
     try:
-        return await driver.stop(chat_id)
+        label = sanitize_account_label(account)
+        result = await registry.get(label).stop(chat_id)
+        return {"account": label, **result}
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
 
 @mcp.tool
-async def gemini_upload_file(chat_id: str, path: str) -> dict:
-    """Attach a file to a chat's prompt. `path` is relative to UPLOAD_DIR
-    on the server (files must be placed there first, e.g. via SFTP/console
-    file manager); absolute paths outside UPLOAD_DIR are refused."""
+async def gemini_upload_file(chat_id: str, path: str,
+                             account: str = "default") -> dict:
+    """Attach a file to a chat's prompt in one account. `path` is
+    relative to UPLOAD_DIR on the server (files must be placed there
+    first, e.g. via SFTP/console file manager); absolute paths
+    outside UPLOAD_DIR are refused."""
     safe = os.path.normpath(os.path.join(UPLOAD_DIR, path))
     if not safe.startswith(os.path.normpath(UPLOAD_DIR) + os.sep):
         return {"error": "PathOutsideUploadDir", "detail": path}
     try:
-        return await driver.upload_file(chat_id, safe)
+        label = sanitize_account_label(account)
+        result = await registry.get(label).upload_file(chat_id, safe)
+        return {"account": label, **result}
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
 
 @mcp.tool
-async def gemini_download_latest(chat_id: str) -> dict:
+async def gemini_download_latest(chat_id: str,
+                                 account: str = "default") -> dict:
     """STUB: list downloadable-looking links in the chat. Real downloading
     of Gemini-generated files is not implemented yet (needs live-DOM work)."""
     try:
-        return await driver.download_latest_info(chat_id)
+        label = sanitize_account_label(account)
+        result = await registry.get(label).download_latest_info(chat_id)
+        return {"account": label, **result}
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
 
 @mcp.tool
-async def gemini_screenshot(chat_id: str) -> dict:
-    """Screenshot a chat page. Returns base64 PNG (data field) — note some
-    MCP clients prefer image content blocks; this JSON form is the portable
-    skeleton version."""
+async def gemini_screenshot(chat_id: str,
+                            account: str = "default") -> dict:
+    """Screenshot a chat page in one account. Returns base64 PNG
+    (data field) — note some MCP clients prefer image content
+    blocks; this JSON form is the portable skeleton version."""
     try:
-        png = await driver.screenshot(chat_id)
-        return {"chat_id": chat_id, "mime": "image/png",
+        label = sanitize_account_label(account)
+        png = await registry.get(label).screenshot(chat_id)
+        return {"account": label, "chat_id": chat_id,
+                "mime": "image/png",
                 "data_base64": base64.b64encode(png).decode("ascii")}
     except Exception as exc:  # noqa: BLE001
         return _err(exc)

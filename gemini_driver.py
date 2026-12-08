@@ -4,6 +4,12 @@ One persistent Chromium context (user_data_dir = PROFILE_DIR) holds the
 Google login state across restarts. Each Gemini chat maps to one page in
 that context; chat_id is the id from the chat URL (/app/<chat_id>).
 
+Multi-account: a GeminiDriver serves ONE account. DriverRegistry (at
+the bottom of this module) owns one lazily-created driver per account
+label, each rooted at its own profile dir (see the account-label
+section below), so several Google accounts can be operated from one
+server, selectable per tool call.
+
 IMPORTANT — selector status:
   Every selector below is marked VERIFIED or UNVERIFIED.
   UNVERIFIED means it was written from knowledge of the Gemini web UI's
@@ -125,6 +131,79 @@ SEL_CHAT_BUTTON = 'button:text-is("Chat")'
 SEL_MODE_PICKER = 'button[aria-label^="Open mode picker"]'
 
 CHAT_URL_RE = re.compile(r"/app/([0-9a-f]{8,})")
+
+# ---------------------------------------------------------------------------
+# Account labels and profile resolution (multi-account support)
+#
+# One GeminiDriver instance serves ONE Google account, rooted at one
+# persistent profile dir. Accounts are addressed by short labels:
+# "default" plus operator-chosen names like "work" or "alt-2". Labels
+# become directory names under ACCOUNTS_DIR, so they are restricted
+# to [a-z0-9_-] (lowercased); anything else — path separators, "..",
+# spaces — is rejected outright, so a label can never escape the
+# accounts dir.
+# ---------------------------------------------------------------------------
+
+DEFAULT_ACCOUNT = "default"
+_ACCOUNT_LABEL_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
+
+
+def sanitize_account_label(label: str | None) -> str:
+    """Normalise an account label, or raise ValueError.
+
+    None / empty mean the default account. Anything else is stripped
+    and lowercased and must then fullmatch [a-z0-9][a-z0-9_-]* —
+    path traversal ("..", "/", "\\") can never survive that.
+    """
+    if label is None:
+        return DEFAULT_ACCOUNT
+    cleaned = str(label).strip().lower()
+    if not cleaned:
+        return DEFAULT_ACCOUNT
+    if not _ACCOUNT_LABEL_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"invalid account label {label!r}: labels are lowercased "
+            "and may contain only [a-z0-9_-], starting with a letter "
+            "or digit")
+    return cleaned
+
+
+def resolve_profile_dir(label: str, accounts_dir: str,
+                        legacy_profile_dir: str) -> str:
+    """Map an account label to its persistent profile directory.
+
+    Named accounts live at <accounts_dir>/<label>. The DEFAULT
+    account resolves to the LEGACY profile dir (PROFILE_DIR,
+    /data/profile — where the original single-account login lives)
+    whenever that dir exists and no <accounts_dir>/default has been
+    created yet: the existing login is adopted in place, never
+    copied. Once <accounts_dir>/default exists it wins, so the
+    migration is one-way and stable.
+    """
+    label = sanitize_account_label(label)
+    if label != DEFAULT_ACCOUNT:
+        return os.path.join(accounts_dir, label)
+    new_default = os.path.join(accounts_dir, DEFAULT_ACCOUNT)
+    if os.path.isdir(new_default):
+        return new_default
+    if legacy_profile_dir and os.path.isdir(legacy_profile_dir):
+        return legacy_profile_dir
+    return new_default
+
+
+def discover_account_labels(accounts_dir: str) -> list[str]:
+    """All account labels known on disk: "default" (always — it
+    resolves to the legacy dir or a fresh dir) plus every validly
+    named subdirectory of accounts_dir. Sorted, default first."""
+    labels = {DEFAULT_ACCOUNT}
+    if accounts_dir and os.path.isdir(accounts_dir):
+        for entry in os.listdir(accounts_dir):
+            if not _ACCOUNT_LABEL_RE.fullmatch(entry):
+                continue
+            if os.path.isdir(os.path.join(accounts_dir, entry)):
+                labels.add(entry)
+    return sorted(labels,
+                  key=lambda name: (name != DEFAULT_ACCOUNT, name))
 
 # JS used by page_info(): collect a visible-text sample and the visible
 # interactive elements (for calibrating the UNVERIFIED selectors above
@@ -302,6 +381,12 @@ class GeminiTimeout(RuntimeError):
     """Raised when an operation exceeds its deadline."""
 
 
+class LoginInProgress(RuntimeError):
+    """Raised when a login handover is requested while another
+    account's handover is already running (the VNC stack is single),
+    or login_done does not match the handover in progress."""
+
+
 @dataclass
 class ChatSession:
     chat_id: str
@@ -372,6 +457,12 @@ class GeminiDriver:
         self._lock = asyncio.Lock()
         self._login_mode = False
         self._xvnc_proc: asyncio.subprocess.Process | None = None
+
+    @property
+    def is_running(self) -> bool:
+        """True when this account's browser context is launched.
+        Checking this never launches anything."""
+        return self._ctx is not None
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -790,6 +881,58 @@ class GeminiDriver:
             "open_chats": sorted(self._chats.keys()),
         }
 
+    async def _login_state_on_current_page(self) -> bool | None:
+        """Login detection on whatever page is currently open,
+        WITHOUT navigating (unlike status(), which loads the app
+        page first). None when the page offers no evidence."""
+        try:
+            page = await self._any_page()
+            return await self._detect_login(page)
+        except Exception:  # noqa: BLE001 - unknown is a valid answer
+            return None
+
+    async def snapshot(self) -> dict:
+        """status()-shaped summary WITHOUT navigating anywhere: the
+        current page is inspected as-is. Used for the non-default
+        accounts in browser_status, where hijacking a chat page just
+        to check login would be rude. A down browser reports down;
+        nothing is launched."""
+        if self._ctx is None:
+            return {"browser": "down", "logged_in": None,
+                    "login_mode": self._login_mode,
+                    "profile_dir": self.profile_dir, "open_chats": []}
+        return {"browser": "up",
+                "logged_in": await self._login_state_on_current_page(),
+                "login_mode": self._login_mode,
+                "profile_dir": self.profile_dir,
+                "open_chats": sorted(self._chats.keys())}
+
+    async def overview(self) -> dict:
+        """This account's slice of accounts_overview: login state
+        (inspected on the current page, never navigated) and each
+        open chat's generation state read from its live page via the
+        same cheap Stop-button check get_state uses. A chat whose
+        page is gone (or errors) reports "unknown". Read-only:
+        launches nothing, navigates nothing."""
+        if self._ctx is None:
+            return {"browser": "down", "logged_in": None,
+                    "open_chats": []}
+        chats = []
+        for chat_id in sorted(self._chats.keys()):
+            state = "unknown"
+            page = self._chats[chat_id].page
+            try:
+                if not page.is_closed():
+                    state = ("generating"
+                             if await self._is_generating(page)
+                             else "finished")
+            except Exception:  # noqa: BLE001 - a dead page is "unknown"
+                state = "unknown"
+            chats.append({"chat_id": chat_id, "state": state})
+        return {"browser": "up",
+                "logged_in": await self._login_state_on_current_page(),
+                "open_chats": chats}
+
     # -- helpers -----------------------------------------------------------
 
     async def _any_page(self) -> Page:
@@ -1199,9 +1342,15 @@ class GeminiDriver:
                     "warning": "No chat id appeared in URL after send.",
                     **notes}
 
+    async def _is_generating(self, page: Page) -> bool:
+        """Cheap generation check shared by get_state() and the
+        accounts overview: the Stop button is present while Gemini
+        is generating. UNVERIFIED selector, as before."""
+        return await page.locator(SEL_STOP_BUTTON).count() > 0
+
     async def get_state(self, chat_id: str) -> dict:
         page = await self._page_for(chat_id)
-        generating = await page.locator(SEL_STOP_BUTTON).count() > 0  # UNVERIFIED
+        generating = await self._is_generating(page)
         # Extract via JS: top-level response containers only, in DOM
         # order. The old locator over the SEL_RESPONSE union matched
         # nested nodes (a model-response AND the message-content
@@ -1269,3 +1418,148 @@ class GeminiDriver:
         return {"chat_id": chat_id, "stub": True,
                 "note": "Listing only; real download not implemented.",
                 "links": links[-20:]}
+
+
+class DriverRegistry:
+    """Owns one GeminiDriver per Google account, created lazily.
+
+    Constructing a driver does NOT launch a browser — a driver's
+    Chromium starts on its first real operation and stays up after
+    that. The container has 4 GiB RAM total and each running
+    Chromium costs roughly 0.5-1 GiB, so accounts are launched only
+    on first use, never all at once.
+
+    Chat state is per driver, hence per account: a chat_id only
+    exists inside its own account's driver registry, so ids can
+    never be used across accounts.
+
+    The noVNC login handover is a SINGLE shared stack (one Xvnc on
+    display :100 / port 5901), so at most one account may be in
+    login mode at a time; login_start/login_done here enforce that
+    with a clear LoginInProgress error instead of letting two
+    handovers fight over the display.
+    """
+
+    def __init__(self, accounts_dir: str, legacy_profile_dir: str,
+                 headless: bool = True,
+                 browser_channel: str | None = None) -> None:
+        self.accounts_dir = accounts_dir
+        self.legacy_profile_dir = legacy_profile_dir
+        self.headless = headless
+        self.browser_channel = browser_channel
+        self._drivers: dict[str, GeminiDriver] = {}
+        self._profile_dirs: dict[str, str] = {}
+        self._login_account: str | None = None
+        self._login_lock = asyncio.Lock()
+
+    # -- lookup --------------------------------------------------------
+
+    def profile_dir_for(self, label: str | None) -> str:
+        """The profile dir for a label, resolved once and pinned.
+        Re-resolving on every call could flip the default account
+        between the legacy dir and <accounts_dir>/default if the
+        latter appeared mid-run, stranding the existing login."""
+        label = sanitize_account_label(label)
+        if label not in self._profile_dirs:
+            self._profile_dirs[label] = resolve_profile_dir(
+                label, self.accounts_dir, self.legacy_profile_dir)
+        return self._profile_dirs[label]
+
+    def get(self, label: str | None = None) -> GeminiDriver:
+        """The driver for an account — created on first use, but its
+        browser is NOT launched until an operation needs it."""
+        label = sanitize_account_label(label)
+        driver = self._drivers.get(label)
+        if driver is None:
+            driver = GeminiDriver(
+                profile_dir=self.profile_dir_for(label),
+                headless=self.headless,
+                browser_channel=self.browser_channel)
+            driver.account_label = label  # for logs/debugging
+            self._drivers[label] = driver
+        return driver
+
+    def known_labels(self) -> list[str]:
+        """Labels discovered on disk (profiles dir) plus every label
+        a driver was created for this run. Default first, then
+        alphabetical."""
+        labels = set(discover_account_labels(self.accounts_dir))
+        labels.update(self._drivers.keys())
+        return sorted(labels,
+                      key=lambda name: (name != DEFAULT_ACCOUNT, name))
+
+    def running_labels(self) -> list[str]:
+        """Labels whose browser is currently launched."""
+        return [label for label, driver in self._drivers.items()
+                if driver.is_running]
+
+    @property
+    def login_account(self) -> str | None:
+        """Label currently in login-handover mode, or None."""
+        return self._login_account
+
+    # -- per-account snapshots (never launch anything) -----------------
+
+    async def snapshot(self, label: str | None = None) -> dict:
+        """browser_status-shaped snapshot of one account. An account
+        with no driver yet reports from disk state only — this never
+        launches a browser."""
+        label = sanitize_account_label(label)
+        driver = self._drivers.get(label)
+        if driver is None:
+            return {"browser": "down", "logged_in": None,
+                    "login_mode": False,
+                    "profile_dir": self.profile_dir_for(label),
+                    "open_chats": []}
+        return await driver.snapshot()
+
+    async def overview(self) -> dict:
+        """accounts_overview payload: one entry per known account.
+        Down accounts are reported from disk only (no launch — RAM);
+        running accounts report live per-chat generation states."""
+        entries = []
+        for label in self.known_labels():
+            driver = self._drivers.get(label)
+            if driver is None or not driver.is_running:
+                entries.append({"account": label, "browser": "down",
+                                "logged_in": None, "open_chats": []})
+            else:
+                entries.append({"account": label,
+                                **await driver.overview()})
+        return {"accounts": entries}
+
+    # -- login handover (single shared VNC stack) ----------------------
+
+    async def login_start(self, label: str | None = None) -> dict:
+        """Enter login-handover mode for ONE account. Raises
+        LoginInProgress when any account (including this one) is
+        already in login mode."""
+        label = sanitize_account_label(label)
+        async with self._login_lock:
+            if self._login_account is not None:
+                raise LoginInProgress(
+                    f"account {self._login_account!r} is already in "
+                    "login mode — finish it with browser_login_done "
+                    f"before starting a handover for {label!r} (the "
+                    "VNC login screen is single).")
+            result = await self.get(label).login_start()
+            self._login_account = label
+            return {"account": label, **result}
+
+    async def login_done(self, label: str | None = None) -> dict:
+        """Leave login-handover mode. The label must match the
+        account whose handover is in progress."""
+        label = sanitize_account_label(label)
+        async with self._login_lock:
+            if self._login_account is None:
+                raise LoginInProgress(
+                    "no login handover is in progress — call "
+                    "browser_login_start first.")
+            if self._login_account != label:
+                raise LoginInProgress(
+                    f"the login handover in progress is for account "
+                    f"{self._login_account!r}, not {label!r}; finish "
+                    "that one first.")
+            result = await self.get(label).login_done()
+            self._login_account = None
+            return {"account": label, **result}

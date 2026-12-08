@@ -17,6 +17,7 @@ FROM mcr.microsoft.com/playwright/python:v1.65.3-jammy
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PROFILE_DIR=/data/profile \
+    ACCOUNTS_DIR=/data/profiles \
     UPLOAD_DIR=/data/files \
     NOVNC_DIR=/opt/novnc \
     PORT=8000
