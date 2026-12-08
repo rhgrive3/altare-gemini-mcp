@@ -37,6 +37,7 @@ from disk_tools import (  # noqa: E402
     cleanup_profile,
     cleanup_profiles,
     plan_profile_cleanup,
+    read_cgroup_resources,
     resolve_data_dir,
 )
 from gemini_driver import GeminiDriver  # noqa: E402
@@ -302,6 +303,56 @@ def test_launch_cache_caps():
               "--media-cache-size=67108864" in args, True)
 
 
+def test_cgroup_resources():
+    """read_cgroup_resources with injected file reads: v2 values,
+    'max' kept as the string, v1 fallback, all-missing nulls,
+    derived pids_used_pct only from two ints."""
+    v2 = {
+        "/sys/fs/cgroup/pids.current": "412\n",
+        "/sys/fs/cgroup/pids.max": "1024\n",
+        "/sys/fs/cgroup/memory.current": "1073741824\n",
+        "/sys/fs/cgroup/memory.max": "max\n",
+    }
+    out = read_cgroup_resources(read_text=v2.get)
+    check("cgroup v2 pids_current", out["pids_current"], 412)
+    check("cgroup v2 pids_max", out["pids_max"], 1024)
+    check("cgroup v2 pids_used_pct", out["pids_used_pct"], 40.2)
+    check("cgroup v2 memory_current", out["memory_current_bytes"],
+          1073741824)
+    check("cgroup v2 memory_max 'max' string", out["memory_max_bytes"],
+          "max")
+
+    v1_only = {
+        "/sys/fs/cgroup/pids/pids.current": "7",
+        "/sys/fs/cgroup/pids/pids.max": "100",
+        "/sys/fs/cgroup/memory/memory.usage_in_bytes": "2048",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes": "4096",
+    }
+    out = read_cgroup_resources(read_text=v1_only.get)
+    check("cgroup v1 fallback pids", out["pids_current"], 7)
+    check("cgroup v1 fallback pct", out["pids_used_pct"], 7.0)
+    check("cgroup v1 fallback memory_max", out["memory_max_bytes"],
+          4096)
+
+    out = read_cgroup_resources(read_text=lambda path: None)
+    check("cgroup all missing", out,
+          {"pids_current": None, "pids_max": None,
+           "memory_current_bytes": None, "memory_max_bytes": None,
+           "pids_used_pct": None})
+
+    unlimited = {
+        "/sys/fs/cgroup/pids.current": "5",
+        "/sys/fs/cgroup/pids.max": "max",
+    }
+    out = read_cgroup_resources(read_text=unlimited.get)
+    check("cgroup unlimited pids_max", out["pids_max"], "max")
+    check("cgroup unlimited pct is null", out["pids_used_pct"], None)
+
+    junk = {"/sys/fs/cgroup/pids.current": "not-a-number"}
+    out = read_cgroup_resources(read_text=junk.get)
+    check("cgroup junk reads null", out["pids_current"], None)
+
+
 def main():
     test_resolve_data_dir()
     test_usage_report()
@@ -309,6 +360,7 @@ def main():
     test_cleanup_skips_running()
     test_cleanup_path_safety()
     test_launch_cache_caps()
+    test_cgroup_resources()
     print("all disk-tools checks passed")
 
 

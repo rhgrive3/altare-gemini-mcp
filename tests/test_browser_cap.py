@@ -10,8 +10,17 @@ into a DriverRegistry):
   - a busy (generating) LRU browser is skipped; the next idle one
     is closed instead
   - the account in login handover is never closed, even when idle
-  - ALL other browsers busy: nothing is closed, the launch
-    proceeds, and the report carries browser_cap_warning
+  - ALL other browsers busy: nothing is closed and the launch
+    is REFUSED — the guard raises BrowserCapacityReached
+    (STRICT cap; the old launch-anyway-with-warning behaviour
+    is gone), classified error_kind browser_capacity_reached
+  - two concurrent start() calls race for one free slot under
+    the registry launch lock: exactly one launches, the other
+    is refused with BrowserCapacityReached
+  - GeminiDriver.is_idle strictness (stubbed pages): a pending
+    approval dialog, a running sub-agent under a finished
+    parent, and an unscannable dialog page all read BUSY; a
+    finished chat with done agents and no dialog reads idle
   - cap=1 with two idle browsers up: both are closed, LRU first
   - the launching account itself is never a close candidate
   - last-used ordering: touch() makes an account the newest, so
@@ -36,10 +45,13 @@ import tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from gemini_driver import (  # noqa: E402
+    BrowserCapacityReached,
+    ChatSession,
     DriverRegistry,
     GeminiDriver,
     parse_max_browsers,
 )
+from supervision import error_kind_for_exception  # noqa: E402
 
 
 def check(name, got, want):
@@ -179,16 +191,20 @@ async def cap_checks():
               ["b"])
         check("login account still up", a.close_calls, 0)
 
-        # -- all busy: proceed with warning, close nothing ----------
+        # -- all busy: STRICT refusal, close nothing --------------
         reg = make_registry(tmp)
         a = inject(reg, FakeDriver("a", idle=False), last_used=100.0)
         b = inject(reg, FakeDriver("b", idle=False), last_used=200.0)
-        report = await reg._enforce_browser_cap(
-            FakeDriver("c", running=False))
-        check("all busy closed none", report["closed_idle_browsers"],
-              [])
-        check("all busy warns",
-              "browser_cap_warning" in report, True)
+        refused = None
+        try:
+            await reg._enforce_browser_cap(
+                FakeDriver("c", running=False))
+        except BrowserCapacityReached as exc:
+            refused = exc
+        check("all busy refuses", refused is not None, True)
+        check("refusal error_kind",
+              error_kind_for_exception(refused),
+              "browser_capacity_reached")
         check("all busy a up", a.close_calls, 0)
         check("all busy b up", b.close_calls, 0)
 
@@ -226,12 +242,121 @@ async def cap_checks():
         check("victim closed", b.close_calls, 1)
 
 
+class _FakePage:
+    def __init__(self):
+        self._closed = False
+
+    def is_closed(self):
+        return self._closed
+
+
+async def driver_idle_strict_checks():
+    """is_idle against stubbed per-page probes: the strict
+    eviction rules (pending dialog / running sub-agent /
+    unverifiable all read busy)."""
+    drv = GeminiDriver(profile_dir="/tmp/never-launched-cap-test")
+    drv._ctx = object()
+    drv._chats["chat1"] = ChatSession(chat_id="chat1",
+                                      page=_FakePage())
+    probes = {"generating": False, "agents": [],
+              "decision": {"decision": "none"}, "scanned": True}
+
+    async def fake_generating(page):
+        return probes["generating"]
+
+    async def fake_agents(page):
+        return probes["agents"]
+
+    async def fake_scan(page):
+        return probes["decision"], probes["scanned"]
+
+    drv._is_generating = fake_generating
+    drv._scrape_agents = fake_agents
+    drv._scan_dialogs = fake_scan
+
+    check("idle: finished, no agents/dialog", await drv.is_idle(),
+          True)
+    probes["agents"] = [{"status": "done"}, {"status": "stopped"}]
+    check("idle: terminal agents ok", await drv.is_idle(), True)
+    probes["agents"] = [{"status": "done"}, {"status": "running"}]
+    check("busy: sub-agent running under finished parent",
+          await drv.is_idle(), False)
+    probes["agents"] = [{"status": "unknown"}]
+    check("busy: agent status unknown", await drv.is_idle(), False)
+    probes["agents"] = []
+    probes["decision"] = {"decision": "blocked"}
+    check("busy: pending approval dialog", await drv.is_idle(),
+          False)
+    probes["decision"] = {"decision": "approve"}
+    check("busy: approvable dialog present", await drv.is_idle(),
+          False)
+    probes["decision"] = {"decision": "none"}
+    probes["scanned"] = False
+    check("busy: dialog scan unverifiable", await drv.is_idle(),
+          False)
+    probes["scanned"] = True
+    probes["generating"] = True
+    check("busy: parent generating", await drv.is_idle(), False)
+
+
+async def concurrency_checks():
+    """Launch exclusivity: cap=2, one slot taken by a busy
+    browser, two real drivers start() concurrently — the shared
+    registry launch lock serialises guard+launch, exactly one
+    launches, the other is refused (BrowserCapacityReached),
+    and the launches never overlap."""
+    with tempfile.TemporaryDirectory() as tmp:
+        reg = make_registry(tmp, max_browsers=2)
+        inject(reg, FakeDriver("busy", idle=False), last_used=1.0)
+        launched = []
+        overlap = {"now": 0, "max": 0}
+
+        def fake_launch(label):
+            async def _launch(headless, timeout):
+                overlap["now"] += 1
+                overlap["max"] = max(overlap["max"], overlap["now"])
+                await asyncio.sleep(0.05)
+                drv = reg._drivers[label]
+                drv._ctx = object()
+                launched.append(label)
+                overlap["now"] -= 1
+
+                async def _busy():
+                    return False
+                drv.is_idle = _busy
+            return _launch
+
+        results = {}
+        for label in ("x", "y"):
+            drv = reg.get(label)
+            drv._launch_once = fake_launch(label)
+
+        async def attempt(label):
+            try:
+                await reg.get(label).start()
+                results[label] = "launched"
+            except BrowserCapacityReached:
+                results[label] = "refused"
+
+        await asyncio.gather(attempt("x"), attempt("y"))
+        check("concurrent: exactly one launched", len(launched), 1)
+        check("concurrent: exactly one refused",
+              sorted(results.values()), ["launched", "refused"])
+        check("concurrent: launches never overlapped",
+              overlap["max"], 1)
+        # The lock is the registry's single shared lock.
+        check("drivers share the registry launch lock",
+              reg.get("x").launch_lock is reg._launch_lock, True)
+
+
 def main():
     os.environ.pop("MAX_BROWSERS", None)
     unit_checks()
     driver_report_checks()
     asyncio.run(driver_idle_checks())
+    asyncio.run(driver_idle_strict_checks())
     asyncio.run(cap_checks())
+    asyncio.run(concurrency_checks())
     print("all browser-cap checks passed")
 
 
