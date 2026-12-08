@@ -43,7 +43,7 @@ MCP client ──HTTPS──▶ Altare Docker App  https://<app>.go.altare.globa
 | `server.py` | FastMCP server, bearer auth, tool definitions, token-gated noVNC HTTP/WebSocket layer |
 | `gemini_driver.py` | Playwright automation of gemini.google.com; all selectors centralised at the top, with calibration status noted per selector; Xvnc (TigerVNC) login-mode management |
 | `jobs_ledger.py` | On-disk jobs ledger (`/data/jobs.json`): per-account send/state history with atomic-ish writes and corruption tolerance |
-| `approvals_log.py` | On-disk approvals log (`/data/approvals.json`): every auto-approved dialog (account, chat, button, dialog text, time), same write/corruption rules as the jobs ledger |
+| `approvals_log.py` | On-disk approvals log (`/data/approvals.json`): every auto-approved dialog (account, chat, button, dialog text, matched action words, time), same write/corruption rules as the jobs ledger |
 | `Dockerfile` | Playwright Python base image + TigerVNC Xvnc; copies the vendored noVNC client from `novnc/` |
 | `research.md` | Altare / FastMCP / ChatGPT-connector research with sources |
 
@@ -127,6 +127,28 @@ any page showing a password or one-time-code input,
 payment/purchase wording, Google-account consent wording, and
 destructive wording (削除 / delete account / …). When in doubt,
 nothing is clicked.
+
+On top of that sits an **action whitelist**: when a dialog
+describes a specific action — measured by what remains of its
+text after permission-ask scaffolding is stripped ("メールを
+送信しますか" leaves content; "許可しますか？" leaves nothing) —
+the described action must name a whitelisted action word
+（マージ, テスト, プッシュ, 同期, レビュー, 返信, 解決, 確認,
+分析, 取得, 読む/読み取り, 検索, 表示, 一覧, 実行, ビルド,
+コンパイル, 作成, 生成, 編集, 更新, コミット, ブランチ,
+チェックアウト, クローン, フェッチ, プル; merge, test, push,
+sync, review, reply, resolve, confirm, PR, CI, analyze, get,
+fetch, read, search, list, view, run, build, compile, create,
+edit, update, commit, branch, checkout, clone, pull — English
+matched on word boundaries, so "test" does not fire inside
+"latest"). A specific action with no whitelist hit is **not**
+clicked; it surfaces as `pending_dialog` with reason
+`action_not_whitelisted`. Generic asks need no action word.
+送信 / send is conditional: it counts only when the same dialog
+also mentions チャット / 指示 / プロンプト (chat / instruction /
+prompt) — sending a prompt is fine, sending mail is not.
+Matched words are recorded in each approvals-log entry as
+`matched_actions` (e.g. `["push", "実行"]`, `["送信+プロンプト"]`).
 
 Every click is recorded twice: in the tool result
 (`auto_approved` in `gemini_get_state` / `gemini_send_prompt`)
