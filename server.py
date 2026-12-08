@@ -144,6 +144,82 @@ def _record_state(label: str, chat_id: str, result: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
+# File transfer helpers (feature 4)
+#
+# Caps, stated in the tool docstrings as well:
+#   MAX_UPLOAD_CONTENT_BYTES — decoded size cap for a file passed to
+#     gemini_upload_file as base64 content (10 MiB).
+#   MAX_DOWNLOAD_RETURN_BYTES — files up to this size are returned
+#     inline as content_base64 by gemini_download_latest (5 MiB);
+#     larger downloads are saved on the server and reported by
+#     path/metadata only.
+# ---------------------------------------------------------------------------
+
+MAX_UPLOAD_CONTENT_BYTES = 10 * 1024 * 1024
+MAX_DOWNLOAD_RETURN_BYTES = 5 * 1024 * 1024
+
+
+def _safe_upload_name(filename: str) -> str:
+    """Reduce a caller-supplied filename to a bare file name inside
+    UPLOAD_DIR: any directory part is stripped (both separators),
+    and empty / dot names are rejected. The result can never escape
+    UPLOAD_DIR."""
+    name = os.path.basename(str(filename).replace("\\", "/").strip())
+    if name in ("", ".", ".."):
+        raise ValueError(f"invalid filename {filename!r}")
+    return name
+
+
+def _write_upload_content(filename: str, content_base64: str) -> tuple[str, int]:
+    """Decode base64 file content and write it into UPLOAD_DIR
+    under a jailed name. Returns (absolute path, decoded size).
+    Raises ValueError on a bad name, invalid base64, or content
+    over MAX_UPLOAD_CONTENT_BYTES."""
+    import base64 as _b64
+
+    name = _safe_upload_name(filename)
+    try:
+        data = _b64.b64decode(content_base64, validate=True)
+    except Exception as exc:  # noqa: BLE001 - normalised for the caller
+        raise ValueError(f"content_base64 is not valid base64: {exc}") \
+            from exc
+    if len(data) > MAX_UPLOAD_CONTENT_BYTES:
+        raise ValueError(
+            f"decoded content is {len(data)} bytes, over the "
+            f"{MAX_UPLOAD_CONTENT_BYTES}-byte cap for content uploads")
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    dest = os.path.join(UPLOAD_DIR, name)
+    if os.path.dirname(os.path.abspath(dest)) != \
+            os.path.abspath(UPLOAD_DIR):
+        raise ValueError(f"filename {filename!r} escapes UPLOAD_DIR")
+    with open(dest, "wb") as fh:
+        fh.write(data)
+    return dest, len(data)
+
+
+def _package_download(path: str) -> dict:
+    """Package a downloaded file for the tool result: inline base64
+    when it fits MAX_DOWNLOAD_RETURN_BYTES, otherwise metadata +
+    the server-side path only (with a note saying why)."""
+    import base64 as _b64
+
+    size = os.path.getsize(path)
+    result: dict = {"filename": os.path.basename(path), "size": size,
+                    "saved_path": path}
+    if size <= MAX_DOWNLOAD_RETURN_BYTES:
+        with open(path, "rb") as fh:
+            result["content_base64"] = _b64.b64encode(
+                fh.read()).decode("ascii")
+    else:
+        result["content_base64"] = None
+        result["note"] = (
+            f"{size} bytes exceeds the "
+            f"{MAX_DOWNLOAD_RETURN_BYTES}-byte inline-return cap; "
+            "the file is saved on the server at saved_path.")
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Browser lifecycle
 # ---------------------------------------------------------------------------
 
@@ -395,19 +471,50 @@ async def gemini_stop(chat_id: str, account: str = "default") -> dict:
 
 
 @mcp.tool
-async def gemini_upload_file(chat_id: str, path: str,
-                             account: str = "default") -> dict:
-    """Attach a file to a chat's prompt in one account. `path` is
-    relative to UPLOAD_DIR on the server (files must be placed there
-    first, e.g. via SFTP/console file manager); absolute paths
-    outside UPLOAD_DIR are refused."""
-    safe = os.path.normpath(os.path.join(UPLOAD_DIR, path))
-    if not safe.startswith(os.path.normpath(UPLOAD_DIR) + os.sep):
-        return {"error": "PathOutsideUploadDir", "detail": path}
+async def gemini_upload_file(chat_id: str, path: str = "",
+                             account: str = "default",
+                             content_base64: str = "",
+                             filename: str = "") -> dict:
+    """Attach a file to a chat's prompt in one account, two ways:
+
+    (a) CONTENT mode: pass `content_base64` (the file's bytes,
+        base64-encoded) plus `filename`. The content is written
+        into UPLOAD_DIR under that name — directory parts are
+        stripped, the file can never land outside UPLOAD_DIR — and
+        then attached. Decoded size cap: 10 MiB
+        (MAX_UPLOAD_CONTENT_BYTES); over-cap content is refused.
+    (b) PATH mode (original behaviour): pass `path`, relative to
+        UPLOAD_DIR on the server (files placed there first, e.g.
+        via SFTP/console file manager); absolute paths outside
+        UPLOAD_DIR are refused.
+
+    Content mode wins when both are given."""
     try:
         label = sanitize_account_label(account)
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+    if content_base64:
+        if not filename:
+            return {"error": "MissingFilename",
+                    "detail": "content mode requires `filename`"}
+        try:
+            safe, size = _write_upload_content(filename,
+                                               content_base64)
+        except ValueError as exc:
+            return _err(exc)
+        source = {"mode": "content", "written_bytes": size}
+    elif path:
+        safe = os.path.normpath(os.path.join(UPLOAD_DIR, path))
+        if not safe.startswith(os.path.normpath(UPLOAD_DIR) + os.sep):
+            return {"error": "PathOutsideUploadDir", "detail": path}
+        source = {"mode": "path"}
+    else:
+        return {"error": "MissingUploadSource",
+                "detail": "pass either path or "
+                          "content_base64+filename"}
+    try:
         result = await registry.get(label).upload_file(chat_id, safe)
-        return {"account": label, **result}
+        return {"account": label, **source, **result}
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
@@ -415,12 +522,25 @@ async def gemini_upload_file(chat_id: str, path: str,
 @mcp.tool
 async def gemini_download_latest(chat_id: str,
                                  account: str = "default") -> dict:
-    """STUB: list downloadable-looking links in the chat. Real downloading
-    of Gemini-generated files is not implemented yet (needs live-DOM work)."""
+    """Download the latest reply's downloadable artifact, for real:
+    the driver clicks the download control in the latest response
+    (Playwright download event) and saves the file into UPLOAD_DIR.
+
+    Returns {downloaded: true, filename, size, saved_path,
+    content_base64} — content_base64 is inline only up to 5 MiB
+    (MAX_DOWNLOAD_RETURN_BYTES); larger files return
+    content_base64: null plus the server-side saved_path. When the
+    latest reply offers nothing downloadable, returns
+    {downloaded: false, note} — never a fake success."""
     try:
         label = sanitize_account_label(account)
-        result = await registry.get(label).download_latest_info(chat_id)
-        return {"account": label, **result}
+        result = await registry.get(label).download_latest(
+            chat_id, UPLOAD_DIR)
+        if not result.get("downloaded"):
+            return {"account": label, "chat_id": chat_id, **result}
+        packaged = _package_download(result["path"])
+        return {"account": label, "chat_id": chat_id,
+                "downloaded": True, **packaged}
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 

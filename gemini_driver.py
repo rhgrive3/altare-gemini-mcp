@@ -117,6 +117,12 @@ SEL_ACCOUNT_AVATAR = (
 # File upload: the "+" / attach button and the hidden file input. UNVERIFIED
 SEL_ATTACH_BUTTON = 'button[aria-label*="Upload"], button[aria-label*="Attach"]'
 SEL_FILE_INPUT = 'input[type="file"]'
+# Download controls inside a response (generated files / images offer
+# one). English + Japanese labels. UNVERIFIED against the live DOM.
+SEL_DOWNLOAD_BUTTON = (
+    'button[aria-label*="Download"], a[aria-label*="Download"], '
+    'button[aria-label*="ダウンロード"], a[aria-label*="ダウンロード"]'
+)
 # Task-mode toggle. CALIBRATED (logged-out DOM, 2026-12-08): the Gemini
 # landing page renders separate buttons whose exact visible text is
 # "Chat" and "Task" (the Chat/Task toggle), plus a mode picker button
@@ -1655,19 +1661,56 @@ class GeminiDriver:
         page = await self._page_for(chat_id)
         return await page.screenshot(full_page=False)
 
-    async def download_latest_info(self, chat_id: str) -> dict:
-        """STUB: report downloadable-looking links in the latest reply.
+    async def download_latest(self, chat_id: str,
+                              dest_dir: str) -> dict:
+        """Download the latest reply's downloadable artifact, for real.
 
-        Actually downloading Gemini-generated files needs live-DOM work
-        (download buttons inside responses); not implemented yet.
-        """
+        Finds a download control inside the LATEST response container
+        (same container preference as get_state's extraction), clicks
+        it under page.expect_download(), and saves the file into
+        dest_dir. Returns {downloaded: True, filename, size, path},
+        or {downloaded: False, note} when the reply offers nothing
+        downloadable or the click starts no download — never a fake
+        success. Selectors UNVERIFIED against the live DOM."""
         page = await self._page_for(chat_id)
-        links = await page.eval_on_selector_all(
-            "a[href]", "els => els.map(e => ({href: e.href, text: e.innerText}))"
-        )
-        return {"chat_id": chat_id, "stub": True,
-                "note": "Listing only; real download not implemented.",
-                "links": links[-20:]}
+        container = None
+        for selector in ("model-response", ".model-response-text",
+                         "message-content"):
+            loc = page.locator(selector)
+            if await loc.count() > 0:
+                container = loc.last
+                break
+        if container is None:
+            return {"downloaded": False,
+                    "note": "no response container found on this chat "
+                            "page (nothing to download)"}
+        buttons = container.locator(SEL_DOWNLOAD_BUTTON)
+        if await buttons.count() == 0:
+            return {"downloaded": False,
+                    "note": "the latest reply has no download control "
+                            "(UNVERIFIED selectors — the reply may "
+                            "simply offer nothing downloadable)"}
+        os.makedirs(dest_dir, exist_ok=True)
+        try:
+            async with page.expect_download(timeout=30_000) as dl_info:
+                await buttons.first.click()
+            download = await dl_info.value
+            failure = await download.failure()
+            if failure is not None:
+                return {"downloaded": False,
+                        "note": f"download started but failed: "
+                                f"{failure}"}
+            suggested = download.suggested_filename or "download.bin"
+            name = os.path.basename(suggested.replace("\\", "/")) \
+                or "download.bin"
+            dest = os.path.join(dest_dir, name)
+            await download.save_as(dest)
+        except Exception as exc:  # noqa: BLE001 - reported, not hidden
+            return {"downloaded": False,
+                    "note": f"download control clicked but no "
+                            f"download completed: {exc!r}"}
+        return {"downloaded": True, "filename": name,
+                "size": os.path.getsize(dest), "path": dest}
 
 
 class DriverRegistry:
