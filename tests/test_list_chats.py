@@ -18,6 +18,11 @@ Unit-level, fixtures + stub pages only — no real browser:
     pass are returned (patient wait engaged); an always-empty
     sidebar returns [] after the window (attempts > 1, elapsed
     bounded); anchors on the first pass cost one extraction
+  - list_chats cold start: the browser is down and the page is
+    about:blank — start() runs first, the page is navigated to
+    the Gemini app BEFORE any extraction, and chats are returned
+    (live bug 2026-12-08: cold list_chats returned [] and only a
+    browser_recover made it work)
 
 The wait constants are shrunk for the suite (same code path, just
 a shorter window) so the run stays fast.
@@ -127,7 +132,11 @@ def make_driver(page):
     async def fake_any_page():
         return page
 
+    async def fake_start(headless=None, launch_timeout_ms=None):
+        return None
+
     driver._any_page = fake_any_page
+    driver.start = fake_start
     return driver
 
 
@@ -168,9 +177,66 @@ async def patient_checks():
     print("all list-chats patient checks passed")
 
 
+class ColdStubPage(StubPage):
+    """A freshly launched context's page: about:blank, recording
+    the order of goto vs evaluate calls."""
+
+    def __init__(self, anchors_queue):
+        super().__init__(anchors_queue)
+        self.url = "about:blank"
+        self.events = []
+
+    async def goto(self, url, wait_until=None, timeout=None):
+        self.events.append(("goto", url))
+        self.url = url
+
+    async def evaluate(self, js, arg=None):
+        self.events.append(("evaluate",))
+        return await super().evaluate(js, arg)
+
+
+async def cold_checks():
+    gemini_driver.RESPONSES_WAIT_TIMEOUT = 5.0
+    gemini_driver.RESPONSES_WAIT_INTERVAL = 0.05
+
+    # Cold start (live bug 2026-12-08): the account browser was
+    # down, list_chats came back [] with the page at about:blank.
+    # The driver must start() the browser first and navigate the
+    # blank page to the app BEFORE extracting.
+    page = ColdStubPage([ANCHORS])
+    driver = GeminiDriver(profile_dir=os.path.join(_TMP, "cold"))
+    driver.account_label = "default"
+    started = {"called": False}
+
+    async def fake_start(headless=None, launch_timeout_ms=None):
+        started["called"] = True
+
+    async def fake_any_page():
+        if not started["called"]:
+            raise AssertionError(
+                "page requested before start(): cold browser")
+        return page
+
+    driver.start = fake_start
+    driver._any_page = fake_any_page
+    out = await driver.list_chats()
+    check("cold start: chats", out["chats"], EXPECTED)
+    check_true("cold start: start() called", started["called"])
+    kinds = [event[0] for event in page.events]
+    check_true("cold start: goto before first evaluate",
+               "goto" in kinds
+               and kinds.index("goto") < kinds.index("evaluate"),
+               str(page.events))
+    check("cold start: goto target", page.events[0][1],
+          gemini_driver.GEMINI_APP)
+
+    print("all list-chats cold-start checks passed")
+
+
 def main():
     shaping_checks()
     asyncio.run(patient_checks())
+    asyncio.run(cold_checks())
     print("all list-chats suites passed")
 
 

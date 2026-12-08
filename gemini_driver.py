@@ -1062,6 +1062,22 @@ class GeminiDriver:
         Checking this never launches anything."""
         return self._ctx is not None
 
+    @property
+    def operation_lock(self) -> asyncio.Lock:
+        """The per-driver operation lock (held by send_prompt for
+        the whole send). The resident watcher (watcher.py) takes
+        the SAME lock non-blockingly for its state polls: a locked
+        driver means a live operation is in flight, so the watcher
+        skips that chat this tick instead of racing it."""
+        return self._lock
+
+    @property
+    def in_login_mode(self) -> bool:
+        """True while this account is in the noVNC login handover
+        (headed browser up). The watcher never polls — and never
+        relaunches — an account mid-handover."""
+        return self._login_mode
+
     # -- lifecycle ---------------------------------------------------------
 
     async def start(self, headless: bool | None = None,
@@ -2252,9 +2268,21 @@ class GeminiDriver:
         return chats, attempts
 
     async def list_chats(self) -> dict:
+        # Cold-start robustness: _any_page() needs a launched
+        # context, so a down browser must be started first (the
+        # normal start() path — the registry's cap guard applies).
+        # A freshly launched context's page sits at about:blank;
+        # the patient extraction would poll a blank page forever,
+        # so navigate to the app first whenever the current page
+        # is not already on gemini.google.com. (Live 2026-12-08:
+        # the first list_chats after a redeploy returned [] with
+        # the page at about:blank; only a browser_recover — which
+        # lands on the app — made it work.)
+        await self.start()
         page = await self._any_page()
-        await page.goto(GEMINI_APP, wait_until="domcontentloaded",
-                        timeout=60_000)
+        if not (page.url or "").startswith(GEMINI_BASE):
+            await page.goto(GEMINI_APP, wait_until="domcontentloaded",
+                            timeout=60_000)
         chats, _attempts = await self._extract_chat_list_patient(page)
         return {"chats": chats,
                 "open_chat_ids": sorted(self._chats.keys())}
