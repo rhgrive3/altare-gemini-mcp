@@ -180,6 +180,13 @@ USAGE_LIMIT_MARKERS = (
 #     action (ACTION_WORDS_JP / ACTION_WORDS_EN) in its text, or
 #     it too surfaces as pending_dialog
 #     (reason "action_not_whitelisted").
+# Surfaced dialogs are also recorded in the pending-approvals
+# store (pending_approvals.py) when one is attached, so a human
+# can review them later (gemini_get_pending_approvals) and
+# approve one explicitly (gemini_approve ->
+# approve_pending_dialog) — manual approval re-runs the same
+# hard exclusions before clicking; only the whitelist/clicking
+# gates are the human's to override.
 # The container selectors are UNVERIFIED against the live DOM
 # (the approval-card markup has not been calibrated yet); the
 # classifier + cue requirement are the real gate, and a scan that
@@ -1131,7 +1138,7 @@ class GeminiDriver:
     def __init__(self, profile_dir: str, headless: bool = True,
                  browser_channel: str | None = None,
                  auto_approve: bool | None = None,
-                 approvals_log=None) -> None:
+                 approvals_log=None, pending_store=None) -> None:
         self.profile_dir = profile_dir
         self.headless = headless  # base mode (env HEADLESS)
         # Browser binary: real Google Chrome by default. Google's
@@ -1176,6 +1183,11 @@ class GeminiDriver:
                 os.environ.get("AUTO_APPROVE"))
         self.auto_approve = bool(auto_approve)
         self._approvals_log = approvals_log
+        # Pending-approvals store (pending_approvals.PendingApprovals
+        # or None): every auto-approve pass records the dialogs it
+        # surfaced but did NOT click here, for human review via
+        # gemini_get_pending_approvals / gemini_approve.
+        self._pending_store = pending_store
         self._auto_approved_pending: dict[str, list[dict]] = {}
 
     @property
@@ -3229,12 +3241,47 @@ class GeminiDriver:
             >= SPECIFIC_ACTION_MIN_RESIDUE_CHARS
 
     @staticmethod
+    def _hard_exclusion_reason(text: str) -> str | None:
+        """The hard-exclusion reason one container's text trips,
+        or None: payment/purchase wording, Google-account consent
+        wording, destructive wording. Shared by _classify_dialog
+        (auto-approve) and approve_pending_dialog (manual
+        approval): a hard-excluded dialog may not be clicked by
+        EITHER path, ever."""
+        lowered = (text or "").lower()
+        if any(marker in text
+               for marker in PAYMENT_TEXT_MARKERS) \
+                or PAYMENT_WORD_RE.search(lowered):
+            return "payment"
+        if any(marker in lowered or marker in text
+               for marker in CONSENT_MARKERS):
+            return "account_consent"
+        if any(marker in lowered or marker in text
+               for marker in DESTRUCTIVE_MARKERS):
+            return "destructive"
+        return None
+
+    @staticmethod
+    def _button_labels(container: dict) -> list[str]:
+        """The container's visible button labels, whitespace-
+        normalised, empties dropped — what a human reviewing the
+        dialog (see the pending-approvals store) is told it
+        offers."""
+        labels = []
+        for button in container.get("buttons") or []:
+            label = " ".join(
+                str(button.get("text") or "").split())
+            if label:
+                labels.append(label)
+        return labels
+
+    @staticmethod
     def _classify_dialog(facts: dict | None) -> dict:
         """Map _DIALOGS_JS facts (+ the page URL) to a decision:
         {"decision": "approve"|"blocked"|"none", "reason",
-        "button_text", "dialog_text", "container_index",
-        "button_index", "matched_actions"}. Pure —
-        fixture-tested.
+        "button_text", "dialog_text", "button_labels",
+        "container_index", "button_index", "matched_actions"}.
+        Pure — fixture-tested.
 
         Precedence is safety-first: an auth page beats everything;
         a visible password/OTP input beats everything else; then
@@ -3254,6 +3301,7 @@ class GeminiDriver:
         words for the approvals log."""
         none = {"decision": "none", "reason": None,
                 "button_text": None, "dialog_text": None,
+                "button_labels": [],
                 "container_index": None, "button_index": None,
                 "matched_actions": []}
         if not facts:
@@ -3273,20 +3321,12 @@ class GeminiDriver:
             text = " ".join(
                 str(container.get("text") or "").split())
             lowered = text.lower()
-            reason = None
-            if any(marker in text
-                   for marker in PAYMENT_TEXT_MARKERS) \
-                    or PAYMENT_WORD_RE.search(lowered):
-                reason = "payment"
-            elif any(marker in lowered or marker in text
-                     for marker in CONSENT_MARKERS):
-                reason = "account_consent"
-            elif any(marker in lowered or marker in text
-                     for marker in DESTRUCTIVE_MARKERS):
-                reason = "destructive"
+            labels = GeminiDriver._button_labels(container)
+            reason = GeminiDriver._hard_exclusion_reason(text)
             if reason is not None:
                 return {**none, "decision": "blocked",
                         "reason": reason,
+                        "button_labels": labels,
                         "dialog_text": text[:300]}
             if first_approve is not None:
                 continue
@@ -3306,27 +3346,33 @@ class GeminiDriver:
                             **none, "decision": "blocked",
                             "reason": "action_not_whitelisted",
                             "button_text": btext,
+                            "button_labels": labels,
                             "dialog_text": text[:300]}
                     first_approve = {
                         **none, "decision": "approve",
                         "button_text": btext,
+                        "button_labels": labels,
                         "dialog_text": text[:300],
                         "container_index": ci, "button_index": bi,
                         "matched_actions": matched}
                     break
         return first_approve if first_approve is not None else none
 
-    async def _scan_dialogs(self, page: Page) -> dict:
+    async def _scan_dialogs(self, page: Page) -> tuple[dict, bool]:
         """One _DIALOGS_JS pass over the page + classification.
-        An unreadable page classifies as "none" — a failed scan
-        must never break the operation that triggered it."""
+        Returns (decision, scanned): scanned is False when the
+        page could not be evaluated at all — the decision is then
+        "none", but the caller must not treat that as proof that
+        no dialog is present. A readable page always classifies
+        from its real facts."""
         try:
             facts = await page.evaluate(_DIALOGS_JS)
         except Exception:  # noqa: BLE001 - no evidence, no decision
-            return self._classify_dialog(None)
+            return self._classify_dialog(None), False
         if isinstance(facts, dict):
             facts = {**facts, "url": page.url}
-        return self._classify_dialog(facts)
+            return self._classify_dialog(facts), True
+        return self._classify_dialog(None), True
 
     async def _click_approval(self, page: Page, chat_id: str,
                               decision: dict) -> dict | None:
@@ -3379,9 +3425,10 @@ class GeminiDriver:
         None}. Never raises."""
         clicked: list[dict] = []
         pending: dict | None = None
+        scanned = False
         try:
             while True:
-                decision = await self._scan_dialogs(page)
+                decision, scanned = await self._scan_dialogs(page)
                 kind = decision.get("decision")
                 if kind == "approve" and self.auto_approve \
                         and len(clicked) < MAX_AUTO_CLICKS_PER_PASS:
@@ -3395,18 +3442,53 @@ class GeminiDriver:
                     pending = {
                         "reason": decision.get("reason"),
                         "dialog_text": decision.get("dialog_text"),
-                        "button_text": decision.get("button_text")}
+                        "button_text": decision.get("button_text"),
+                        "button_labels":
+                            decision.get("button_labels") or []}
                 elif kind == "approve":
                     pending = {
                         "reason": ("auto_approve_disabled"
                                    if not self.auto_approve
                                    else "auto_approve_pass_cap"),
                         "dialog_text": decision.get("dialog_text"),
-                        "button_text": decision.get("button_text")}
+                        "button_text": decision.get("button_text"),
+                        "button_labels":
+                            decision.get("button_labels") or []}
                 break
         except Exception:  # noqa: BLE001 - never break the caller
             pass
+        self._note_pending_outcome(chat_id, pending, scanned)
         return {"clicked": clicked, "pending_dialog": pending}
+
+    def _note_pending_outcome(self, chat_id: str,
+                              pending: dict | None,
+                              scanned: bool) -> None:
+        """Record one auto-approve pass's outcome in the pending
+        store (when one is attached): a surfaced dialog becomes
+        (or refreshes) a pending entry for human review; a pass
+        that actually read the page and found NO pending dialog
+        marks the chat's open entries gone (resolved in the UI,
+        dismissed, or the generation moved on). A pass whose
+        scan failed proves nothing and records nothing. Page-
+        level blocks carry no dialog text and are not recorded
+        (observe() no-ops on them — a login wall is not an
+        approvable dialog). Never raises: the store is a record,
+        not a gate."""
+        store = self._pending_store
+        if store is None:
+            return
+        try:
+            if pending is not None:
+                store.observe(
+                    self.account_label, chat_id,
+                    pending.get("dialog_text") or "",
+                    button_labels=pending.get("button_labels"),
+                    reason=pending.get("reason"))
+            elif scanned:
+                store.mark_gone_for_chat(self.account_label,
+                                         chat_id)
+        except Exception:  # noqa: BLE001 - never break the caller
+            pass
 
     async def _observe_approvals(self, page: Page,
                                  chat_id: str) -> dict:
@@ -3442,6 +3524,138 @@ class GeminiDriver:
         send_prompt's observation and earlier get_state scans)
         since the previous drain."""
         return self._auto_approved_pending.pop(chat_id, [])
+
+    # -- manual approval (human-in-the-loop) ---------------------------
+
+    @staticmethod
+    def _dialog_texts_match(recorded: str | None,
+                            current: str | None) -> bool:
+        """Does a live container's text correspond to a recorded
+        pending entry's dialog_text? Both sides are whitespace-
+        normalised. The recorded text was truncated at 300 chars,
+        so equality, or the shorter side being a prefix of the
+        longer (with a minimum length, so a stub of scaffolding
+        can never "match" everything), counts as the same
+        dialog. Pure — fixture-tested."""
+        a = " ".join(str(recorded or "").split())
+        b = " ".join(str(current or "").split())
+        if not a or not b:
+            return False
+        if a == b:
+            return True
+        short, longer = (a, b) if len(a) <= len(b) else (b, a)
+        return len(short) >= 40 and longer.startswith(short)
+
+    async def approve_pending_dialog(self, chat_id: str,
+                                     entry: dict) -> dict:
+        """Manually approve ONE recorded pending dialog (the
+        gemini_approve path): open the chat, rescan its dialogs,
+        and click the approve button of the dialog matching the
+        recorded entry — if it is still there and does not trip
+        a HARD exclusion.
+
+        The hard exclusions bind this path exactly as they bind
+        the auto-approver: an auth page, a visible password/OTP
+        input, or a matching dialog carrying payment / account-
+        consent / destructive wording is refused with
+        error_kind "hard_excluded" and NOTHING is clicked. A
+        successful click is recorded in the approvals log with
+        actor "manual" and the entry's id as approval_id.
+
+        Returns a result dict (approved True/False + reason).
+        Raises only when the chat cannot be opened or the page
+        cannot be scanned at all — the caller maps that onto
+        the error taxonomy and the entry stays pending."""
+        page = await self._page_for(chat_id)
+        try:
+            facts = await page.evaluate(_DIALOGS_JS)
+        except Exception as exc:  # noqa: BLE001 - reported, not hidden
+            raise RuntimeError(
+                f"dialog scan failed: {exc!r}") from exc
+        if not isinstance(facts, dict):
+            facts = {}
+        facts = {**facts, "url": page.url}
+        base = {"account": self.account_label, "chat_id": chat_id,
+                "approval_id": entry.get("id")}
+        url = str(facts.get("url") or "")
+        if "accounts.google.com" in url or "ServiceLogin" in url \
+                or "/signin" in url:
+            return {**base, "approved": False,
+                    "hard_excluded": True,
+                    "error_kind": "hard_excluded",
+                    "reason": "auth_page"}
+        if facts.get("has_password_input") \
+                or facts.get("has_otp_input"):
+            return {**base, "approved": False,
+                    "hard_excluded": True,
+                    "error_kind": "hard_excluded",
+                    "reason": "credential_input"}
+        recorded = entry.get("dialog_text") or ""
+        for ci, container in enumerate(facts.get("containers")
+                                       or []):
+            text = " ".join(
+                str(container.get("text") or "").split())
+            if not self._dialog_texts_match(recorded, text):
+                continue
+            hard = self._hard_exclusion_reason(text)
+            if hard is not None:
+                return {**base, "approved": False,
+                        "hard_excluded": True,
+                        "error_kind": "hard_excluded",
+                        "reason": hard,
+                        "dialog_text": text[:300]}
+            for bi, button in enumerate(container.get("buttons")
+                                        or []):
+                btext = " ".join(
+                    str(button.get("text") or "").split())
+                if not btext or btext.casefold() not in \
+                        _APPROVE_BUTTON_SET:
+                    continue
+                tag = f"{ci}:{bi}"
+                loc = page.locator(
+                    f'[data-gemini-approve-btn="{tag}"]')
+                try:
+                    if await loc.count() == 0:
+                        return {**base, "approved": False,
+                                "reason": "button_vanished",
+                                "dialog_text": text[:300]}
+                    await loc.first.click(timeout=3_000)
+                except Exception:  # noqa: BLE001 - no click happened
+                    return {**base, "approved": False,
+                            "reason": "click_failed",
+                            "dialog_text": text[:300]}
+                matched = self._match_actions(text)
+                record = {"account": self.account_label,
+                          "chat_id": chat_id,
+                          "button_text": btext,
+                          "dialog_text": text[:300],
+                          "matched_actions": matched,
+                          "actor": "manual",
+                          "approval_id": entry.get("id"),
+                          "at": time.time()}
+                if self._approvals_log is not None:
+                    try:
+                        record = self._approvals_log.record(
+                            self.account_label, chat_id, btext,
+                            text[:300], matched_actions=matched,
+                            actor="manual",
+                            approval_id=entry.get("id"))
+                    except Exception:  # noqa: BLE001
+                        pass  # the click still counts
+                # Let the UI react before the caller rescans.
+                await asyncio.sleep(0.5)
+                return {**base, "approved": True,
+                        "button_text": btext,
+                        "dialog_text": text[:300],
+                        "matched_actions":
+                            record.get("matched_actions") or [],
+                        "actor": "manual",
+                        "at": record.get("at")}
+            return {**base, "approved": False,
+                    "reason": "no_approve_button",
+                    "dialog_text": text[:300]}
+        return {**base, "approved": False,
+                "reason": "dialog_gone"}
 
     async def stop(self, chat_id: str) -> dict:
         page = await self._page_for(chat_id)
@@ -3567,7 +3781,7 @@ class DriverRegistry:
                  headless: bool = True,
                  browser_channel: str | None = None,
                  max_browsers: int | None = None,
-                 approvals_log=None) -> None:
+                 approvals_log=None, pending_store=None) -> None:
         self.accounts_dir = accounts_dir
         self.legacy_profile_dir = legacy_profile_dir
         self.headless = headless
@@ -3576,6 +3790,10 @@ class DriverRegistry:
         # None): handed to every created driver so auto-approval
         # clicks from any account land in the one audit file.
         self._approvals_log = approvals_log
+        # Shared pending-approvals store (or None): handed to
+        # every driver the same way, so pending dialogs from any
+        # account land in the one human-review queue.
+        self._pending_store = pending_store
         if max_browsers is None:
             max_browsers = parse_max_browsers(
                 os.environ.get("MAX_BROWSERS"))
@@ -3623,7 +3841,8 @@ class DriverRegistry:
                 profile_dir=self.profile_dir_for(label),
                 headless=self.headless,
                 browser_channel=self.browser_channel,
-                approvals_log=self._approvals_log)
+                approvals_log=self._approvals_log,
+                pending_store=self._pending_store)
             driver.account_label = label  # for logs/debugging
             driver.launch_guard = self._enforce_browser_cap
             self._drivers[label] = driver
