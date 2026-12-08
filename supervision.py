@@ -52,6 +52,7 @@ ERROR_KINDS = (
     "logged_out",
     "browser_down",
     "browser_crash",
+    "browser_capacity_reached",
     "disk_full",
     "network",
     "model_unverified",
@@ -92,6 +93,7 @@ def error_kind_for_health(health_class: str | None,
 _EXCEPTION_NAME_KINDS = {
     "LoginRequired": "login_required",
     "ModelUnverified": "model_unverified",
+    "BrowserCapacityReached": "browser_capacity_reached",
 }
 
 # Message markers, checked in order, for exceptions whose type
