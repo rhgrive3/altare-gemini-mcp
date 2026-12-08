@@ -43,6 +43,7 @@ MCP client ──HTTPS──▶ Altare Docker App  https://<app>.go.altare.globa
 | `server.py` | FastMCP server, bearer auth, tool definitions, token-gated noVNC HTTP/WebSocket layer |
 | `gemini_driver.py` | Playwright automation of gemini.google.com; all selectors centralised at the top, with calibration status noted per selector; Xvnc (TigerVNC) login-mode management |
 | `jobs_ledger.py` | On-disk jobs ledger (`/data/jobs.json`): per-account send/state history with atomic-ish writes and corruption tolerance |
+| `approvals_log.py` | On-disk approvals log (`/data/approvals.json`): every auto-approved dialog (account, chat, button, dialog text, time), same write/corruption rules as the jobs ledger |
 | `Dockerfile` | Playwright Python base image + TigerVNC Xvnc; copies the vendored noVNC client from `novnc/` |
 | `research.md` | Altare / FastMCP / ChatGPT-connector research with sources |
 
@@ -66,8 +67,9 @@ Every tool below takes an optional `account` label (default
 `gemini_health(account)`, `gemini_retry(account, chat_id?)`,
 `gemini_get_models(account)`, `gemini_get_limits(account)`,
 `gemini_batch_send(items)`, `gemini_wait_any(targets, timeout_seconds)`,
-`gemini_batch_get_state(targets)`, `gemini_get_agents(account, chat_id)`
-(27 tools).
+`gemini_batch_get_state(targets)`, `gemini_get_agents(account, chat_id)`,
+`gemini_get_approvals(account?, chat_id?)`
+(28 tools).
 
 `browser_status()` keeps its historical shape — the top-level fields
 describe the **default** account — and adds an `accounts` map with a
@@ -101,6 +103,42 @@ if the prompt already appears there, it does NOT resend
 Caveat: the ledger truncates prompts at 500 chars, so a retried
 prompt longer than that is resent in its recorded (truncated)
 form, flagged via `prompt_may_be_truncated`.
+
+### Auto-approval of in-app prompts
+
+While a chat generates, Gemini — Task mode especially — can stop
+and ask for approval (run this command? use this tool?) with an
+inline card or modal. With `AUTO_APPROVE` on (the default), the
+driver clicks such approvals itself: `gemini_get_state` scans the
+chat page on every call, `gemini_send_prompt` watches briefly
+right after sending, and the `gemini_wait_any` /
+`gemini_batch_get_state` polls inherit the behaviour through
+`get_state`.
+
+The scope is strict. A click happens only when **all** of these
+hold: the button sits inside a visible confirmation container
+(dialog / modal / approval card); the container's text reads like
+a permission/confirmation request; and the button's text exactly
+matches an approve label (許可する / 許可 / Allow / Approve /
+続行する / Continue / はい / Yes / 実行 / Run). Hard exclusions
+are **never** clicked and are surfaced as `pending_dialog` in the
+`get_state` result instead: auth pages (`accounts.google.com`),
+any page showing a password or one-time-code input,
+payment/purchase wording, Google-account consent wording, and
+destructive wording (削除 / delete account / …). When in doubt,
+nothing is clicked.
+
+Every click is recorded twice: in the tool result
+(`auto_approved` in `gemini_get_state` / `gemini_send_prompt`)
+and in the approvals log at `APPROVALS_FILE` (default
+`/data/approvals.json`), readable any time via
+`gemini_get_approvals(account?, chat_id?)` — the audit trail of
+what was approved on your behalf. Set `AUTO_APPROVE=0` to disable
+clicking entirely; detection still runs and dialogs still
+surface as `pending_dialog` (with reason
+`auto_approve_disabled`). The dialog container selectors are
+first-cut and uncalibrated against a live approval card; the
+classification rules above are the real gate.
 
 ### File transfer
 
@@ -148,6 +186,8 @@ the `raw_texts` of a live running Task chat.
 | `ACCOUNTS_DIR` | no | `/data/profiles` | Base dir for per-account profiles: account `<label>` lives at `ACCOUNTS_DIR/<label>` (the default account uses it only once `ACCOUNTS_DIR/default` exists — until then it resolves to `PROFILE_DIR`). **Must be inside the data folder.** |
 | `UPLOAD_DIR` | no | `/data/files` | Only files under here can be attached via `gemini_upload_file`; content uploads are written here and downloads land here too. |
 | `JOBS_FILE` | no | `/data/jobs.json` | Jobs ledger path (send/state history per account+chat). **Must be inside the data folder** to survive redeploys. |
+| `APPROVALS_FILE` | no | `/data/approvals.json` | Approvals log path — every auto-approved dialog is recorded here (see `gemini_get_approvals`). **Must be inside the data folder** to survive redeploys. |
+| `AUTO_APPROVE` | no | `1` | `1` = the driver clicks Gemini in-app approval prompts itself (strict scope — never auth pages, credential inputs, payment/consent/destructive dialogs; those surface as `pending_dialog`). `0` disables clicking; detection and `pending_dialog` reporting still work. |
 | `MAX_BROWSERS` | no | `2` | Cap on simultaneously running account browsers. Before a launch that would exceed the cap, the least-recently-used **idle** browsers are closed (a browser in login mode or with a generating chat is never closed; if all are busy the launch proceeds with a `browser_cap_warning`). Profiles on disk are unlimited — only *running* browsers are capped. Tool results report closures as `closed_idle_browsers`. |
 | `PORT` | no | `8000` | Listen port (Altare injects its own for Docker Apps). |
 | `HEADLESS` | no | `1` | `0` = headed mode for the login handover (with noVNC, below). |
