@@ -40,6 +40,8 @@ from playwright.async_api import (
     async_playwright,
 )
 
+from supervision import compute_task_state
+
 GEMINI_BASE = "https://gemini.google.com"
 GEMINI_APP = GEMINI_BASE + "/app"
 
@@ -936,6 +938,19 @@ class LoginRequired(RuntimeError):
     """Raised when the persistent profile is not logged in to Google."""
 
 
+class ModelUnverified(RuntimeError):
+    """Raised by send_prompt(strict_model=True) when the requested
+    model could not be VERIFIED as selected in the picker before
+    sending (picker unopenable, requested model not offered, or
+    the post-click selection does not show it). Nothing is sent.
+    The verification facts ride along on .verification so the
+    caller can report exactly what the picker showed."""
+
+    def __init__(self, message: str, verification: dict) -> None:
+        super().__init__(message)
+        self.verification = verification
+
+
 class GeminiTimeout(RuntimeError):
     """Raised when an operation exceeds its deadline."""
 
@@ -1706,16 +1721,19 @@ class GeminiDriver:
     @staticmethod
     def _classify_health(facts: dict) -> str:
         """Map gathered page facts to one health class:
-        browser_down / crashed / usage_limit / logged_out /
+        browser_down / browser_crash / usage_limit / logged_out /
         generating / ok / unknown. Pure — fixture-tested.
         Precedence: a dead browser beats everything; a usage-limit
         banner beats logged_out (the banner is the actionable
         fact); logged_out beats generating (a signed-out page's
-        Stop button is not a generation); generating beats ok."""
+        Stop button is not a generation); generating beats ok.
+        ("browser_crash" is the supervision taxonomy's name —
+        error_kind aligns 1:1 for every class but "generating",
+        which maps to error_kind "ok".)"""
         if not facts.get("browser_up"):
             return "browser_down"
         if not facts.get("page_alive"):
-            return "crashed"
+            return "browser_crash"
         if facts.get("usage_limit"):
             return "usage_limit"
         if facts.get("logged_in") is False:
@@ -1747,7 +1765,7 @@ class GeminiDriver:
             await page.evaluate("() => 1")
             facts["page_alive"] = True
         except Exception:  # noqa: BLE001 - a dead context IS the fact
-            return {"health": "crashed", "browser": "up",
+            return {"health": "browser_crash", "browser": "up",
                     "logged_in": None, "generating": False,
                     "usage_limit_detected": False, **base}
         try:
@@ -1926,27 +1944,139 @@ class GeminiDriver:
             return "done"
         return "unknown"
 
+    # A verbatim completion timestamp as the Task UI might show
+    # one: a full date, a JP month/day date, or a bare clock time
+    # (24h, or with AM/PM / 午前・午後). Matched as a SUBSTRING and
+    # returned verbatim — never reformatted, never invented.
+    _AGENT_TIME_RES = (
+        re.compile(r"\d{4}/\d{1,2}/\d{1,2}"
+                   r"(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?"),
+        re.compile(r"\d{1,2}月\d{1,2}日"
+                   r"(?:\s*(?:午前|午後)?\s*\d{1,2}:\d{2})?"),
+        re.compile(r"(?:午前|午後)\s*\d{1,2}:\d{2}"),
+        re.compile(r"\d{1,2}:\d{2}(?::\d{2})?"
+                   r"\s*(?:AM|PM|am|pm)?"),
+    )
+    _AGENT_COMPLETION_CUES = ("完了", "completed", "complete",
+                              "done", "finished")
+
+    # A line that is NOTHING but a status word (the entry's own
+    # status label rendered as its last line) — activity skips it.
+    # A work line that merely CONTAINS a cue ("Searching the
+    # web") is activity, not a status line, so this is an
+    # exact-match set, not substring matching.
+    _AGENT_STATUS_WORDS = frozenset({
+        "running", "working", "in progress", "thinking",
+        "searching", "generating", "done", "completed", "complete",
+        "finished", "stopped", "cancelled", "canceled", "error",
+        "failed", "実行中", "処理中", "進行中", "生成中", "検索中",
+        "考え中", "完了", "停止", "中止", "キャンセル", "エラー",
+        "失敗", "成功"})
+
+    @classmethod
+    def _agent_completed_at(cls, lines: list[str]) -> str | None:
+        """The completion timestamp an agent entry SHOWS, verbatim,
+        or None. Lines carrying a completion cue are searched
+        first, then any line — a bare clock time elsewhere in the
+        entry is still the only time the UI shows for it. Pure."""
+        ordered = [ln for ln in lines
+                   if any(cue in ln.lower()
+                          for cue in cls._AGENT_COMPLETION_CUES)]
+        ordered += [ln for ln in lines if ln not in ordered]
+        for line in ordered:
+            for pattern in cls._AGENT_TIME_RES:
+                match = pattern.search(line)
+                if match:
+                    return match.group(0)
+        return None
+
     @classmethod
     def _agent_entries_from_candidates(cls,
                                        candidates: list) -> list[dict]:
         """Turn _AGENTS_JS candidates into agent entries:
-        {label (the text's first <=120 chars), status, text (<=300),
-        source}. Empty/duplicate texts are dropped; order is DOM
-        order. Pure — fixture-tested."""
+        {label, status, activity, result_excerpt, completed_at,
+        text, source}.
+
+          label          the entry's first line (<=120 chars)
+          status         from the UI's own words
+                         (_agent_status_from_text over the whole
+                         entry text)
+          activity       the latest work line the entry shows:
+                         its LAST line when it has more than one
+                         (skipping a trailing completion-timestamp
+                         line), else None — a one-line entry shows
+                         no separate activity line
+          result_excerpt for a finished agent (done / stopped /
+                         error), the entry text after its first
+                         line (<=300 chars) — the result AS SHOWN;
+                         None while running, or when the entry
+                         shows nothing beyond its label line
+          completed_at   a timestamp the entry itself shows,
+                         verbatim (see _agent_completed_at), else
+                         None — the UI does not always show one
+
+        Empty/duplicate texts are dropped; order is DOM order.
+        Pure — fixture-tested. Fields the UI does not show are
+        honest nulls, never reconstructions."""
         entries: list[dict] = []
         seen: set[str] = set()
         for cand in candidates or []:
-            text = " ".join(str(cand.get("text") or "").split())
+            raw = str(cand.get("text") or "")
+            text = " ".join(raw.split())
             if not text or text in seen:
                 continue
             seen.add(text)
+            lines = [ln.strip() for ln in raw.splitlines()
+                     if ln.strip()]
+            if not lines:
+                lines = [text]
+            status = cls._agent_status_from_text(text)
+            completed_at = cls._agent_completed_at(lines)
+            activity = None
+            if len(lines) >= 2:
+                last = lines[-1]
+                last_is_status_line = (
+                    last.lower().strip(" .:・")
+                    in cls._AGENT_STATUS_WORDS
+                    or any(cue in last.lower()
+                           for cue in cls._AGENT_COMPLETION_CUES)
+                    or (completed_at is not None
+                        and completed_at in last))
+                if last_is_status_line:
+                    # The last line is the completion/status
+                    # line; the activity is the line above it —
+                    # when there is one above the label.
+                    activity = lines[-2] if len(lines) >= 3 \
+                        else None
+                else:
+                    activity = last
+            result_excerpt = None
+            if status in ("done", "stopped", "error") \
+                    and len(lines) >= 2:
+                rest = " ".join(lines[1:]).strip()
+                result_excerpt = rest[:300] if rest else None
             entries.append({
-                "label": text[:120],
-                "status": cls._agent_status_from_text(text),
+                "label": lines[0][:120],
+                "status": status,
+                "activity": activity[:300] if activity else None,
+                "result_excerpt": result_excerpt,
+                "completed_at": completed_at,
                 "text": text[:300],
                 "source": cand.get("source"),
             })
         return entries
+
+    async def _scrape_agents(self, page: Page) -> list[dict]:
+        """The agent entries visible on a chat page (see
+        get_agents). Never raises: an unreadable page yields []
+        (no agents seen) rather than failing the caller —
+        get_state uses this on its hot path."""
+        try:
+            candidates = await page.evaluate(
+                _AGENTS_JS, AGENT_CONTAINER_SELECTORS)
+        except Exception:  # noqa: BLE001 - no evidence
+            return []
+        return self._agent_entries_from_candidates(candidates)
 
     async def get_agents(self, chat_id: str) -> dict:
         """What the Task-mode UI itself shows about its internal
@@ -1957,13 +2087,23 @@ class GeminiDriver:
         {agents: [], raw_texts: [...], note} — agent counts are
         never invented. Patterns (AGENT_CONTAINER_SELECTORS +
         status keywords) are first-cut and recalibratable from the
-        raw_texts this returns on a live running Task chat."""
+        raw_texts this returns on a live running Task chat.
+
+        parent_state / task_state follow the supervision rule
+        (P0-1): task_state is "generating" while the parent OR
+        any agent is still running — a finished parent with
+        running children is not finished."""
         page = await self._page_for(chat_id)
+        parent_state = ("generating"
+                        if await self._is_generating(page)
+                        else "finished")
         try:
             candidates = await page.evaluate(
                 _AGENTS_JS, AGENT_CONTAINER_SELECTORS)
         except Exception as exc:  # noqa: BLE001 - reported honestly
             return {"agents": [], "raw_texts": [],
+                    "parent_state": parent_state,
+                    "task_state": parent_state,
                     "note": f"agent scrape failed: {exc!r}"}
         agents = self._agent_entries_from_candidates(candidates)
         raw = [str(c.get("text") or "")[:300]
@@ -1976,6 +2116,9 @@ class GeminiDriver:
                     "status-keyword patterns need calibration "
                     "against a live running Task chat)")
         return {"agents": agents, "raw_texts": raw[:50],
+                "parent_state": parent_state,
+                "task_state": compute_task_state(parent_state,
+                                                  agents),
                 "note": note}
 
     # -- helpers -----------------------------------------------------------
@@ -2436,16 +2579,182 @@ class GeminiDriver:
         await option.first.click()
         return {"model": model}
 
+    # -- strict model verification (P0-4) ------------------------------
+    #
+    # set_model above is best-effort: when its UNVERIFIED selector
+    # missed, a send still went out under whatever model happened
+    # to be selected (observed in production: NEON requested, the
+    # picker never even opened, the prompt sent anyway). The
+    # strict path below exists for callers who would rather not
+    # send at all: verify_model() reads the OPEN menu (the same
+    # _MODELS_JS extraction get_models uses), switches the
+    # selection when needed, then RE-READS the menu and only
+    # reports verified when the requested model positively shows
+    # as selected.
+
+    @staticmethod
+    def _model_label_matches(label: str | None, model: str) -> bool:
+        """Does a picker item's label name `model`? Menu items can
+        carry a suffix ("Neon — fastest" style), so an exact match
+        OR the model at the label's start counts; a label merely
+        CONTAINING the name mid-string does not (a different,
+        longer model name must not impersonate the requested
+        one)."""
+        if not label or not model:
+            return False
+        label = label.strip()
+        return label == model or label.startswith(model)
+
+    async def _open_model_menu(self, page: Page) -> list | None:
+        """Open the model picker and read its items (_MODELS_JS),
+        LEAVING the menu open on success. None when the picker is
+        absent or the menu does not open/read."""
+        picker = page.locator(SEL_MODEL_PICKER)  # UNVERIFIED
+        if await picker.count() == 0:
+            return None
+        try:
+            await picker.first.click()
+            await page.wait_for_timeout(800)
+            return await page.evaluate(_MODELS_JS)
+        except Exception:  # noqa: BLE001 - unreadable is a result
+            return None
+
+    async def _close_model_menu(self, page: Page) -> None:
+        try:
+            await page.keyboard.press("Escape")
+        except Exception:  # noqa: BLE001 - best effort
+            pass
+
+    @classmethod
+    def _selected_model_label(cls, items: list | None) -> str | None:
+        """The label the menu marks selected, or None."""
+        for item in items or []:
+            if isinstance(item, dict) and item.get("selected"):
+                return item.get("label")
+        return None
+
+    async def verify_model(self, page: Page, model: str) -> dict:
+        """Verify (switching if needed) that `model` is the
+        picker's selected model. Returns {verified, selected,
+        options, note} — verified ONLY when a menu read positively
+        shows the requested model selected (after the switch,
+        when one was needed). The picker is never left open."""
+        items = await self._open_model_menu(page)
+        if not items:
+            return {"verified": False, "selected": None,
+                    "options": [],
+                    "note": "model picker could not be opened/read "
+                            "(UNVERIFIED selector)"}
+        options = [str(item.get("label") or "")
+                   for item in items if isinstance(item, dict)]
+        selected = self._selected_model_label(items)
+        if self._model_label_matches(selected, model):
+            await self._close_model_menu(page)
+            return {"verified": True, "selected": selected,
+                    "options": options,
+                    "note": "requested model already selected"}
+        target = next(
+            (label for label in options
+             if self._model_label_matches(label, model)), None)
+        if target is None:
+            await self._close_model_menu(page)
+            return {"verified": False, "selected": selected,
+                    "options": options,
+                    "note": f"requested model {model!r} is not "
+                            "among the picker's options"}
+        # Switch: the menu is still open from the read above.
+        try:
+            option = page.get_by_text(model, exact=False)
+            if await option.count() == 0:
+                await self._close_model_menu(page)
+                return {"verified": False, "selected": selected,
+                        "options": options,
+                        "note": f"option for {model!r} vanished "
+                                "before it could be clicked"}
+            await option.first.click()
+            await page.wait_for_timeout(500)
+        except Exception as exc:  # noqa: BLE001 - reported
+            await self._close_model_menu(page)
+            return {"verified": False, "selected": selected,
+                    "options": options,
+                    "note": f"clicking the {model!r} option failed: "
+                            f"{exc!r}"}
+        # Re-read: only a positive selected marker verifies.
+        items = await self._open_model_menu(page)
+        selected = self._selected_model_label(items)
+        if items:
+            options = [str(item.get("label") or "")
+                       for item in items
+                       if isinstance(item, dict)]
+        await self._close_model_menu(page)
+        verified = self._model_label_matches(selected, model)
+        return {"verified": verified, "selected": selected,
+                "options": options,
+                "note": ("selection switched and verified"
+                         if verified else
+                         "clicked the option but the re-read does "
+                         "not show it selected")}
+
+    async def get_current_model(self, chat_id: str | None = None) -> dict:
+        """Read the model picker's current selection on a chat
+        page (or the account's current page): {selected_model,
+        options_visible, verified}. verified means a menu read
+        positively identified the selected entry — an unopenable
+        picker yields selected_model None and verified False,
+        never a guessed label."""
+        if chat_id:
+            page = await self._page_for(chat_id)
+        else:
+            await self.start()
+            page = await self._any_page()
+            if "gemini.google.com" not in (page.url or ""):
+                await page.goto(GEMINI_APP,
+                                wait_until="domcontentloaded",
+                                timeout=60_000)
+        items = await self._open_model_menu(page)
+        await self._close_model_menu(page)
+        if not items:
+            return {"selected_model": None, "options_visible": [],
+                    "verified": False,
+                    "note": "model picker could not be opened/read "
+                            "(UNVERIFIED selector)"}
+        selected = self._selected_model_label(items)
+        return {"selected_model": selected,
+                "options_visible": [str(item.get("label") or "")
+                                    for item in items
+                                    if isinstance(item, dict)],
+                "verified": selected is not None,
+                "note": None}
+
     async def send_prompt(self, chat_id: str, text: str,
                           task_mode: bool = False,
-                          model: str | None = None) -> dict:
+                          model: str | None = None,
+                          strict_model: bool = False) -> dict:
         async with self._lock:
             page = await self._page_for(chat_id)
             await self._require_login(page)
             notes: dict = {}
             if task_mode:
                 notes["task_mode"] = await self.set_task_mode(page, True)
-            if model:
+            if model and strict_model:
+                # Strict model verification (P0-4): the requested
+                # model must be POSITIVELY verified as selected
+                # before anything is typed. Any failure — picker
+                # unopenable, model not offered, selection not
+                # confirmed after switching — aborts the send with
+                # ModelUnverified; nothing is posted under an
+                # unverified model.
+                verification = await self.verify_model(page, model)
+                if not verification["verified"]:
+                    raise ModelUnverified(
+                        f"strict_model: requested model {model!r} "
+                        f"could not be verified as selected "
+                        f"({verification.get('note')}); nothing "
+                        "was sent", verification)
+                notes["model"] = {
+                    "model": model, "verified": True,
+                    "selected": verification["selected"]}
+            elif model:
                 notes["model"] = await self.set_model(page, model)
             box = page.locator(SEL_PROMPT_INPUT).first  # UNVERIFIED
             # Wait for the composer to be really usable, then let the
@@ -2560,9 +2869,23 @@ class GeminiDriver:
             # state source) before classifying.
             generating = await self._is_generating(page)
         latest = replies[-1] if replies else ""
+        parent_state = "generating" if generating else "finished"
+        # Agent separation (P0-1): the parent's own state is only
+        # half the story in Task mode — the parent row can read
+        # finished while its sub-agents still run. Scrape the
+        # agent entries the UI shows and compute the task state
+        # from BOTH: "state" IS the task state, so every existing
+        # consumer (watcher, ledger, wait tools) inherits the
+        # rule — a chat is finished only when the parent finished
+        # AND no agent is running.
+        agents = await self._scrape_agents(page)
+        task_state = compute_task_state(parent_state, agents)
         result = {
             "chat_id": chat_id,
-            "state": "generating" if generating else "finished",
+            "state": task_state,
+            "parent_state": parent_state,
+            "task_state": task_state,
+            "agents": agents,
             "latest_reply": latest,
             "all_replies": replies,
             "response_count": len(replies),
