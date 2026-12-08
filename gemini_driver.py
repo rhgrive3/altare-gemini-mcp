@@ -32,6 +32,7 @@ import re
 import shutil
 import time
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 from playwright.async_api import (
     BrowserContext,
@@ -1175,6 +1176,10 @@ class LoginRequired(RuntimeError):
     """Raised when the persistent profile is not logged in to Google."""
 
 
+class ChatUnverified(RuntimeError):
+    """The requested existing chat is not positively identified in the UI."""
+
+
 class BrowserCapacityReached(RuntimeError):
     """Raised by the registry's launch guard when the
     concurrent-browser cap (MAX_BROWSERS) is reached and NO
@@ -1806,13 +1811,14 @@ class GeminiDriver:
             cannot be read, or a dialog scan that could not run
             all count as BUSY — the cap never closes a browser it
             cannot prove idle."""
-        if self._ctx is None or self._login_mode:
+        if self._ctx is None or self._login_mode or self._lock.locked():
             return False
         for session in self._chats.values():
             page = session.page
             try:
                 if page.is_closed():
-                    continue
+                    return False
+                self._assert_chat_identity(page, session.chat_id)
                 if await self._is_generating(page):
                     return False
                 for agent in await self._scrape_agents(page):
@@ -2276,8 +2282,7 @@ class GeminiDriver:
         logged_in: bool | None = None
         try:
             page = await self._any_page()
-            await page.goto(GEMINI_APP, wait_until="domcontentloaded",
-                            timeout=30_000)
+            # Status is observational: never navigate an existing chat.
             logged_in = await self._detect_login(page)
         except Exception as exc:  # noqa: BLE001
             if is_page_crash_error(exc):
@@ -2348,9 +2353,18 @@ class GeminiDriver:
             page = self._chats[chat_id].page
             try:
                 if not page.is_closed():
-                    state = ("generating"
-                             if await self._is_generating(page)
-                             else "finished")
+                    self._assert_chat_identity(page, chat_id)
+                    generating = await self._is_generating(page)
+                    agents = await self._scrape_agents(page)
+                    decision, scanned = await self._scan_dialogs(page)
+                    replies = await self._extract_replies_once(page)
+                    self._assert_chat_identity(page, chat_id)
+                    parent = ("generating" if generating else
+                              "finished" if replies else "unknown")
+                    if scanned:
+                        state = compute_task_state(parent, agents)
+                        if decision.get("decision") in ("approve", "blocked"):
+                            state = "generating"
             except Exception:  # noqa: BLE001 - a dead page is "unknown"
                 state = "unknown"
             chats.append({"chat_id": chat_id, "state": state})
@@ -2922,26 +2936,57 @@ class GeminiDriver:
             "handover, or inspect the page with browser_page_info first."
         )
 
+    @staticmethod
+    def _chat_id_from_url(url: str) -> str | None:
+        """Only an exact HTTPS Gemini conversation route identifies a chat."""
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            return None
+        if parsed.scheme != "https" or parsed.netloc != "gemini.google.com":
+            return None
+        match = CHAT_URL_RE.fullmatch(parsed.path.rstrip("/"))
+        return match.group(1) if match else None
+
+    def _assert_chat_identity(self, page: Page, chat_id: str) -> None:
+        if chat_id != "new" and self._chat_id_from_url(page.url) != chat_id:
+            raise ChatUnverified(
+                f"Requested chat {chat_id!r}, but Gemini is at "
+                f"{urlsplit(page.url).path!r}; no operation performed "
+                "on the unverified conversation.")
+
     async def _page_for(self, chat_id: str) -> Page:
-        """Return the page for chat_id, navigating it into existence."""
+        """Return only a page positively associated with the requested chat."""
+        if chat_id != "new" and not re.fullmatch(r"[0-9a-f]{8,}", chat_id):
+            raise ChatUnverified("Invalid Gemini conversation id.")
         await self.start()
         assert self._ctx is not None
         if chat_id != "new" and chat_id in self._chats:
-            return self._chats[chat_id].page
+            page = self._chats[chat_id].page
+            if not page.is_closed() and self._chat_id_from_url(page.url) == chat_id:
+                return page
+            # A redirected or replaced page is not evidence of completion.
+            # Never navigate a page now displaying another conversation.
+            del self._chats[chat_id]
         page = await self._ctx.new_page()
         self._watch_page(page)
-        if chat_id == "new":
-            await page.goto(GEMINI_APP, wait_until="domcontentloaded",
-                            timeout=60_000)
-        else:
-            await page.goto(f"{GEMINI_APP}/{chat_id}",
-                            wait_until="domcontentloaded", timeout=60_000)
-            self._chats[chat_id] = ChatSession(chat_id=chat_id, page=page)
+        try:
+            url = GEMINI_APP if chat_id == "new" else f"{GEMINI_APP}/{chat_id}"
+            await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+            if chat_id != "new":
+                self._assert_chat_identity(page, chat_id)
+                self._chats[chat_id] = ChatSession(chat_id=chat_id, page=page)
+        except BaseException:
+            # Only this newly-created, unregistered page is ours to close.
+            try:
+                await page.close()
+            except Exception:
+                pass
+            raise
         return page
 
     async def _current_chat_id(self, page: Page) -> str | None:
-        m = CHAT_URL_RE.search(page.url)
-        return m.group(1) if m else None
+        return self._chat_id_from_url(page.url)
 
     # -- whole-browser inspection (no chat required) -----------------------
 
@@ -3133,6 +3178,7 @@ class GeminiDriver:
         # caller's first get_state race the render. On an
         # already-rendered page this is a single extraction.
         await self._extract_replies_patient(page)
+        self._assert_chat_identity(page, chat_id)
         return {"chat_id": chat_id, "url": page.url,
                 "title": await page.title()}
 
@@ -3600,6 +3646,7 @@ class GeminiDriver:
             # page initialisation.
             await box.wait_for(state="visible", timeout=30_000)
             await asyncio.sleep(0.8)
+            self._assert_chat_identity(page, chat_id)
             await box.click()
             # Make sure the editor actually holds the prompt before
             # sending: type via the keyboard (registers with the
@@ -3616,6 +3663,7 @@ class GeminiDriver:
                 actual = ""
             if probe_text and probe_text not in actual:
                 await box.fill(text)
+            self._assert_chat_identity(page, chat_id)
             send = page.locator(SEL_SEND_BUTTON)
             try:
                 await send.first.wait_for(state="visible",
@@ -3627,6 +3675,7 @@ class GeminiDriver:
             for _ in range(30):
                 cid = await self._current_chat_id(page)
                 if cid:
+                    self._assert_chat_identity(page, chat_id)
                     self._chats[cid] = ChatSession(chat_id=cid, page=page)
                     # Post-send observation: watch briefly for an
                     # approval dialog the new generation opens
@@ -3701,8 +3750,10 @@ class GeminiDriver:
             # the render too; re-sample it (same check, not a new
             # state source) before classifying.
             generating = await self._is_generating(page)
+        self._assert_chat_identity(page, chat_id)
         latest = replies[-1] if replies else ""
-        parent_state = "generating" if generating else "finished"
+        parent_state = ("generating" if generating else
+                        "finished" if replies else "unknown")
         # Agent separation (P0-1): the parent's own state is only
         # half the story in Task mode — the parent row can read
         # finished while its sub-agents still run. Scrape the
@@ -3732,8 +3783,16 @@ class GeminiDriver:
         # as pending_dialog. The scan never fails get_state.
         approval = await self._auto_approve_pass(page, chat_id)
         result["auto_approved"] = self._drain_auto_approved(chat_id)
+        self._assert_chat_identity(page, chat_id)
         if approval["pending_dialog"] is not None:
             result["pending_dialog"] = approval["pending_dialog"]
+        # An approval or just-clicked approval is not task completion.
+        # Keep legacy generating semantics so existing waiters/watchers
+        # retain the job; pending_dialog gives the specific reason.
+        if approval["pending_dialog"] is not None or approval["clicked"]:
+            result["state"] = result["task_state"] = "generating"
+        elif result["state"] == "unknown" and chat_id != "new":
+            result["error_kind"] = "chat_unverified"
         return result
 
     # -- auto-approval of in-app approval prompts ---------------------
