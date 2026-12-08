@@ -245,6 +245,7 @@ async def cap_checks():
 class _FakePage:
     def __init__(self):
         self._closed = False
+        self.url = "https://gemini.google.com/app/abc123def456"
 
     def is_closed(self):
         return self._closed
@@ -256,7 +257,7 @@ async def driver_idle_strict_checks():
     unverifiable all read busy)."""
     drv = GeminiDriver(profile_dir="/tmp/never-launched-cap-test")
     drv._ctx = object()
-    drv._chats["chat1"] = ChatSession(chat_id="chat1",
+    drv._chats["abc123def456"] = ChatSession(chat_id="abc123def456",
                                       page=_FakePage())
     probes = {"generating": False, "agents": [],
               "decision": {"decision": "none"}, "scanned": True}
