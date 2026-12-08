@@ -1048,8 +1048,59 @@ def match_chrome_pids_for_profile(
     return pids
 
 
+# ---------------------------------------------------------------------------
+# Thread-exhaustion launch failures + retry schedule
+#
+# When the container's thread/pid budget is exhausted (usually by
+# orphaned Chrome processes from crashed launches — see the zombie
+# sweep), Chrome dies during startup with pthread_create failures
+# and Playwright surfaces the browser's own log inside the launch
+# exception. Those failures are TRANSIENT in a way other launch
+# errors are not: sweep the orphans, wait for the kernel to reap,
+# and the same launch can succeed. start() therefore retries a
+# thread-exhaustion launch with exponential backoff (sweep before
+# every retry); every other launch error — including the strict
+# cap's BrowserCapacityReached — propagates immediately.
+# ---------------------------------------------------------------------------
+
+THREAD_EXHAUSTION_MARKERS = ("pthread_create",
+                             "resource temporarily unavailable")
+
+# Waits (seconds) before retry attempts 1..3 after a
+# thread-exhaustion launch failure: 5s -> 15s -> 45s. Module
+# constants so tests can shrink the schedule instead of sleeping.
+LAUNCH_RETRY_WAITS = (5.0, 15.0, 45.0)
+
+
+def is_thread_exhaustion_error(exc: BaseException | None) -> bool:
+    """True when an exception's text carries the thread/pid
+    exhaustion signature (Chrome's stderr, quoted by Playwright
+    into the launch error). Case-insensitive substring match —
+    the signature has appeared both as pthread_create failing
+    directly and as the errno text 'Resource temporarily
+    unavailable'. Pure."""
+    if exc is None:
+        return False
+    message = str(exc).lower()
+    return any(marker in message
+               for marker in THREAD_EXHAUSTION_MARKERS)
+
+
 class LoginRequired(RuntimeError):
     """Raised when the persistent profile is not logged in to Google."""
+
+
+class BrowserCapacityReached(RuntimeError):
+    """Raised by the registry's launch guard when the
+    concurrent-browser cap (MAX_BROWSERS) is reached and NO
+    running browser is evictable (every one is generating,
+    holding a pending approval dialog, in login handover, or
+    unverifiable). STRICT cap: the launch does NOT proceed —
+    launching anyway is what produced the pthread_create thread
+    exhaustion this class exists to prevent. Classified as
+    error_kind "browser_capacity_reached" (supervision
+    taxonomy); never retried inside start() — it is a clean
+    refusal the caller can act on (wait, or close something)."""
 
 
 class ModelUnverified(RuntimeError):
@@ -1167,10 +1218,30 @@ class GeminiDriver:
         # when the browser is already up) so the registry can
         # enforce the concurrent-browser cap (MAX_BROWSERS). It
         # returns a launch-report dict ({"closed_idle_browsers":
-        # [...], maybe "browser_cap_warning": ...}) or None; the
-        # report is kept for consume_launch_report().
+        # [...]}) or None; the report is kept for
+        # consume_launch_report(). Under the STRICT cap the guard
+        # raises BrowserCapacityReached instead of letting the
+        # launch proceed into a full house.
         self.launch_guard = None
+        # Optional asyncio.Lock installed by DriverRegistry (the
+        # SAME lock object on every driver): start() holds it
+        # across the cap guard + the launch itself, so two
+        # concurrent launches cannot both pass the cap check and
+        # overshoot MAX_BROWSERS.
+        self.launch_lock: asyncio.Lock | None = None
         self._launch_report: dict | None = None
+        # Launch-state flags for the zombie sweep + retry logic:
+        # _launching is True while a start() launch sequence is in
+        # flight (the registry sweep never touches a launching
+        # driver's profile); _launch_failed remembers that the
+        # last launch attempt crashed/failed, so the next start()
+        # sweeps this profile's orphaned Chromes before launching.
+        self._launching = False
+        self._launch_failed = False
+        # Cumulative count of orphaned Chrome processes this
+        # driver's sweeps have killed (surfaced via browser_status
+        # as zombies_swept_total).
+        self.zombies_swept_total = 0
         # Auto-approval of in-app approval prompts (see the
         # constants block): enabled unless AUTO_APPROVE opts out
         # (a constructor argument wins over the env). Clicks are
@@ -1195,6 +1266,14 @@ class GeminiDriver:
         """True when this account's browser context is launched.
         Checking this never launches anything."""
         return self._ctx is not None
+
+    @property
+    def launch_in_progress(self) -> bool:
+        """True while a start() launch sequence is in flight for
+        this driver. The registry's zombie sweep skips launching
+        drivers: a mid-launch Chrome is not an orphan, however
+        dead it may look from /proc."""
+        return self._launching
 
     @property
     def operation_lock(self) -> asyncio.Lock:
@@ -1223,19 +1302,41 @@ class GeminiDriver:
         `launch_timeout_ms` overrides Playwright's launch deadline
         (default 180s) — the handover passes a shorter one so a hung
         launch fails fast enough for login_start's sweep-and-retry to
-        be useful."""
+        be useful.
+
+        Launch exclusivity: when the registry installed its launch
+        lock, the cap guard + the launch itself run under it, so
+        concurrent start() calls (any account) serialise and cannot
+        both pass the cap check and overshoot MAX_BROWSERS."""
         if self._ctx is not None:
             return
+        if self.launch_lock is not None:
+            async with self.launch_lock:
+                if self._ctx is not None:
+                    return  # launched while we waited for the lock
+                await self._start_locked(headless, launch_timeout_ms)
+            return
+        await self._start_locked(headless, launch_timeout_ms)
+
+    async def _start_locked(self, headless: bool | None,
+                            launch_timeout_ms: int | None) -> None:
+        """start()'s body, run under the registry launch lock when
+        one is installed."""
         if headless is None:
             headless = self.headless
-        # Concurrent-browser cap: the registry's guard closes LRU
-        # idle browsers of OTHER accounts to make room for this
-        # launch (or reports that everyone is busy and the launch
-        # proceeds anyway). A guard failure must never block a
-        # launch — the cap is resource hygiene, not a gate.
+        # Concurrent-browser cap (STRICT): the registry's guard
+        # closes LRU idle browsers of OTHER accounts to make room
+        # for this launch; when nothing is evictable it raises
+        # BrowserCapacityReached and the launch does NOT happen —
+        # that refusal propagates (a clean answer a supervisor can
+        # act on, not a launch failure, and never retried). Any
+        # OTHER guard failure must never block a launch — the cap
+        # machinery is resource hygiene, not a gate.
         if self.launch_guard is not None:
             try:
                 report = await self.launch_guard(self)
+            except BrowserCapacityReached:
+                raise
             except Exception as exc:  # noqa: BLE001
                 print(f"[browser-cap] launch guard failed for "
                       f"{self.account_label!r}: {exc!r}; launching "
@@ -1243,6 +1344,67 @@ class GeminiDriver:
                 report = None
             if report:
                 self._note_launch_report(report)
+        self._launching = True
+        try:
+            if self._launch_failed:
+                # The previous launch on this profile crashed or
+                # failed: its Chrome processes may still be alive
+                # as orphans, holding threads/pids (and the
+                # profile's singleton lock). Sweep them before
+                # launching again.
+                self._launch_failed = False
+                await self.sweep_zombie_chromes()
+            await self._launch_with_retries(headless,
+                                            launch_timeout_ms)
+        finally:
+            self._launching = False
+
+    async def _launch_with_retries(self, headless: bool,
+                                   launch_timeout_ms: int | None
+                                   ) -> None:
+        """Launch, with the thread-exhaustion retry schedule: on
+        a pthread_create / 'Resource temporarily unavailable'
+        failure, sweep this profile's orphaned Chromes, wait
+        (LAUNCH_RETRY_WAITS: 5s -> 15s -> 45s) and retry, up to
+        the schedule's length. A launch that succeeds after a
+        retry is flagged in the launch report (launch_retried).
+        Every other error — and a thread-exhaustion error that
+        outlasts the schedule — propagates. A failed attempt's
+        Playwright instance is stopped so retries (and later
+        launches) leak no driver processes."""
+        attempt = 0
+        while True:
+            try:
+                await self._launch_once(headless, launch_timeout_ms)
+            except Exception as exc:
+                self._launch_failed = True
+                if self._pw is not None:
+                    try:
+                        await self._pw.stop()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self._pw = None
+                if not is_thread_exhaustion_error(exc) \
+                        or attempt >= len(LAUNCH_RETRY_WAITS):
+                    raise
+                wait = LAUNCH_RETRY_WAITS[attempt]
+                attempt += 1
+                print(f"[launch] thread exhaustion launching "
+                      f"{self.account_label!r} (retry {attempt}/"
+                      f"{len(LAUNCH_RETRY_WAITS)} after {wait}s): "
+                      f"{exc!r}", flush=True)
+                await self.sweep_zombie_chromes()
+                await asyncio.sleep(wait)
+                continue
+            self._launch_failed = False
+            if attempt:
+                self._note_launch_report({"launch_retried": True})
+            return
+
+    async def _launch_once(self, headless: bool,
+                           launch_timeout_ms: int | None) -> None:
+        """A single launch attempt: start Playwright and open the
+        persistent context on this driver's profile."""
         os.makedirs(self.profile_dir, exist_ok=True)
         self._pw = await async_playwright().start()
         launch_kwargs: dict = {}
@@ -1321,7 +1483,8 @@ class GeminiDriver:
         accumulate across the several launches a single tool call
         can trigger (e.g. login_start's sweep-and-retry): closed
         labels append, deduplicated, in order; the newest cap
-        warning wins."""
+        warning wins; a thread-exhaustion retry that eventually
+        launched is flagged launch_retried."""
         if self._launch_report is None:
             self._launch_report = {"closed_idle_browsers": []}
         closed = self._launch_report["closed_idle_browsers"]
@@ -1331,25 +1494,44 @@ class GeminiDriver:
         if report.get("browser_cap_warning"):
             self._launch_report["browser_cap_warning"] = \
                 report["browser_cap_warning"]
+        if report.get("launch_retried"):
+            self._launch_report["launch_retried"] = True
 
     def consume_launch_report(self) -> dict | None:
         """Return (and clear) the pending launch report, or None
-        when no launch since the last consume closed anything or
-        raised a cap warning. Reports with neither are dropped."""
+        when no launch since the last consume closed anything,
+        raised a cap warning, or needed a thread-exhaustion retry.
+        Reports with none of those are dropped."""
         report, self._launch_report = self._launch_report, None
         if not report:
             return None
         if not report.get("closed_idle_browsers") \
-                and not report.get("browser_cap_warning"):
+                and not report.get("browser_cap_warning") \
+                and not report.get("launch_retried"):
             return None
         return report
 
+    # Agent statuses that prove an agent has finished its work.
+    # Anything else ("running", "unknown", an unparseable entry)
+    # leaves the chat unproven — and unproven is busy.
+    _AGENT_TERMINAL_STATUSES = ("done", "stopped", "error")
+
     async def is_idle(self) -> bool:
         """True when the registry's cap enforcement may close this
-        browser: it is running, NOT in login mode, and no open chat
-        is currently generating. Anything unverifiable (a chat page
-        that errors the generation check) counts as BUSY — the cap
-        never closes a browser it cannot prove idle."""
+        browser: it is running, NOT in login mode, and EVERY open
+        chat is provably finished —
+
+          - the chat's task_state is finished: the parent is not
+            generating AND no Task-mode sub-agent is still running
+            (a finished parent with running children is busy);
+          - no approval dialog is pending on any open chat (a
+            dialog waiting for a human must not be evicted from
+            under them);
+          - nothing about the chat is unknown/unverifiable: a
+            page that errors any check, an agent whose status
+            cannot be read, or a dialog scan that could not run
+            all count as BUSY — the cap never closes a browser it
+            cannot prove idle."""
         if self._ctx is None or self._login_mode:
             return False
         for session in self._chats.values():
@@ -1358,6 +1540,15 @@ class GeminiDriver:
                 if page.is_closed():
                     continue
                 if await self._is_generating(page):
+                    return False
+                for agent in await self._scrape_agents(page):
+                    if (agent or {}).get("status") \
+                            not in self._AGENT_TERMINAL_STATUSES:
+                        return False
+                decision, scanned = await self._scan_dialogs(page)
+                if not scanned:
+                    return False
+                if decision.get("decision") in ("approve", "blocked"):
                     return False
             except Exception:  # noqa: BLE001 - unverifiable = busy
                 return False
@@ -1485,6 +1676,50 @@ class GeminiDriver:
         return {"killed_chrome_pids": zombies,
                 "removed_locks": removed,
                 "live_chrome_pids": live}
+
+    async def sweep_zombie_chromes(self) -> dict:
+        """Kill orphaned Chrome processes holding THIS profile and
+        drop its singleton locks once no live Chrome remains.
+
+        An orphan is a Chrome whose --user-data-dir is exactly
+        this profile while this driver has NO live browser: within
+        this container the profile is exclusively ours, so such a
+        process can only be a leftover of a crashed/timed-out
+        launch (its own, or a previous server run's). Orphans keep
+        counting against the container's thread/pid budget until
+        killed — they are what turns later launches into
+        pthread_create failures.
+
+        Safety: REFUSES (returns zeros) while this driver is
+        running or in login-handover mode — a live browser's
+        processes are never touched. Callers that sweep across
+        accounts (DriverRegistry.sweep_orphan_chromes) additionally
+        skip drivers whose launch is in flight. Kills are counted
+        in self.zombies_swept_total and logged, one line per sweep
+        that killed anything."""
+        empty = {"killed": 0, "pids": [], "removed_locks": []}
+        if self._ctx is not None or self._login_mode:
+            return empty
+        entries = read_proc_cmdlines()
+        zombies = match_chrome_pids_for_profile(entries,
+                                                self.profile_dir)
+        if zombies:
+            await self._terminate_pids(zombies)
+            entries = read_proc_cmdlines()
+        live = match_chrome_pids_for_profile(entries, self.profile_dir)
+        removed = self._remove_stale_profile_locks(self.profile_dir,
+                                                   live)
+        if zombies:
+            self.zombies_swept_total += len(zombies)
+            print(f"[zombie-sweep] killed {len(zombies)} "
+                  f"process(es) for "
+                  f"{self.account_label or 'default'}", flush=True)
+        if removed:
+            print(f"[zombie-sweep] removed stale locks {removed} "
+                  f"for {self.account_label or 'default'}",
+                  flush=True)
+        return {"killed": len(zombies), "pids": zombies,
+                "removed_locks": removed}
 
     @classmethod
     def _step_error(cls, step: str, detail: str) -> RuntimeError:
@@ -3802,6 +4037,11 @@ class DriverRegistry:
         self._profile_dirs: dict[str, str] = {}
         self._login_account: str | None = None
         self._login_lock = asyncio.Lock()
+        # ONE launch lock shared by every driver (installed in
+        # get()): a driver's start() holds it across the cap
+        # guard + its launch, serialising launches registry-wide
+        # so concurrent requests cannot overshoot the cap.
+        self._launch_lock = asyncio.Lock()
         # Last tool-call time per account label, for the cap's LRU
         # choice. Updated by get() (every account tool routes
         # through it) and by the cap guard for the launching
@@ -3845,6 +4085,7 @@ class DriverRegistry:
                 pending_store=self._pending_store)
             driver.account_label = label  # for logs/debugging
             driver.launch_guard = self._enforce_browser_cap
+            driver.launch_lock = self._launch_lock
             self._drivers[label] = driver
         self.touch(label)
         return driver
@@ -3871,14 +4112,22 @@ class DriverRegistry:
     async def _enforce_browser_cap(self,
                                    launching: GeminiDriver) -> dict | None:
         """Launch guard installed on every registry driver (see
-        GeminiDriver.launch_guard): runs inside start() immediately
-        before `launching`'s browser actually launches. Closes LRU
-        idle browsers of OTHER accounts until the running count
-        leaves room under the cap, and returns the launch report
-        for the launching driver's result. When every other browser
-        is busy (login mode / generating / unclosable), the launch
-        proceeds anyway — the report then carries
-        "browser_cap_warning" instead of a refusal."""
+        GeminiDriver.launch_guard): runs inside start() —
+        under the registry launch lock — immediately before
+        `launching`'s browser actually launches. Closes LRU idle
+        browsers of OTHER accounts until the running count leaves
+        room under the cap, and returns the launch report for the
+        launching driver's result.
+
+        STRICT cap: when every other running browser is busy
+        (generating, holding a pending approval dialog, in login
+        mode, or unverifiable — see GeminiDriver.is_idle), the
+        guard raises BrowserCapacityReached and the launch does
+        NOT proceed. The previous behaviour (launch anyway with a
+        warning) is what let a third Chrome into a full container
+        and produced the pthread_create thread-exhaustion crashes;
+        a clean refusal the caller can retry later is strictly
+        better than a crashed launch."""
         label = launching.account_label
         if label is not None:
             self.touch(label)
@@ -3886,17 +4135,16 @@ class DriverRegistry:
                   if name != label]
         closed: list[str] = []
         blocked: set[str] = set()
-        warning: str | None = None
         while len(others) - len(closed) >= self.max_browsers:
             candidate = await self._lru_idle_candidate(others, blocked)
             if candidate is None:
-                warning = (
+                raise BrowserCapacityReached(
                     f"browser cap MAX_BROWSERS={self.max_browsers} "
-                    "reached and every other running browser is "
-                    "busy (login mode or generating); launching "
-                    f"{label!r} anyway — expect memory/thread "
-                    "pressure in this 4 GiB container.")
-                break
+                    f"reached: {len(others) - len(closed)} other "
+                    "browser(s) running and none is evictable "
+                    "(every one is generating, holding a pending "
+                    "approval dialog, in login mode, or "
+                    f"unverifiable); refusing to launch {label!r}")
             print(f"[browser-cap] closing idle browser "
                   f"{candidate!r} (least recently used) to make "
                   f"room for {label!r}", flush=True)
@@ -3908,12 +4156,44 @@ class DriverRegistry:
                 blocked.add(candidate)
                 continue
             closed.append(candidate)
-        if not closed and warning is None:
+        if not closed:
             return None
-        report: dict = {"closed_idle_browsers": closed}
-        if warning is not None:
-            report["browser_cap_warning"] = warning
-        return report
+        return {"closed_idle_browsers": closed}
+
+    # -- zombie / orphan Chrome sweep --------------------------------
+
+    @property
+    def zombies_swept_total(self) -> int:
+        """Cumulative orphaned Chrome processes killed by every
+        created driver's sweeps since this server started
+        (surfaced by browser_status)."""
+        return sum(driver.zombies_swept_total
+                   for driver in self._drivers.values())
+
+    async def sweep_orphan_chromes(self) -> dict:
+        """Sweep EVERY known account profile for orphaned Chrome
+        processes (see GeminiDriver.sweep_zombie_chromes): a
+        profile is swept only when its driver is not running, not
+        in login handover, and not mid-launch — a live browser's
+        processes are never touched. Drivers are created (never
+        launched) for accounts not seen yet this run so their
+        on-disk profiles are covered too. Returns
+        {"killed": {account: n}, "total": n,
+        "zombies_swept_total": cumulative}."""
+        killed: dict[str, int] = {}
+        for label in self.known_labels():
+            driver = self._drivers.get(label)
+            if driver is None:
+                driver = self.get(label)
+            if driver.is_running or driver.in_login_mode \
+                    or driver.launch_in_progress:
+                continue
+            report = await driver.sweep_zombie_chromes()
+            if report["killed"]:
+                killed[label] = report["killed"]
+        return {"killed": killed,
+                "total": sum(killed.values()),
+                "zombies_swept_total": self.zombies_swept_total}
 
     def known_labels(self) -> list[str]:
         """Labels discovered on disk (profiles dir) plus every label
