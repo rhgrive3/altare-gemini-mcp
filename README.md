@@ -73,6 +73,12 @@ Every tool below takes an optional `account` label (default
 `server_disk_usage()`, `server_cleanup_caches()`
 (30 tools).
 
+On an existing chat, `gemini_get_state` (and `gemini_switch_chat`)
+waits for the conversation to finish rendering before reporting —
+if the first reply extraction comes back empty it retries for up
+to ~12s, so a just-opened chat no longer reads as a false
+"finished, 0 replies".
+
 `browser_status()` keeps its historical shape — the top-level fields
 describe the **default** account — and adds an `accounts` map with a
 status snapshot per known account. `accounts_overview()` is the

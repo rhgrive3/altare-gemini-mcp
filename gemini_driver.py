@@ -546,6 +546,22 @@ _RESPONSES_JS = """() => {
 }"""
 
 
+# Reply-extraction patience on existing-chat pages. Navigating to
+# /app/<id> returns at domcontentloaded, but the conversation DOM
+# renders asynchronously afterwards: a single immediate extraction
+# races the render and reports a false "finished, 0 replies" for a
+# chat that is in fact fully loaded (verified live 2026-12-08: an
+# immediate get_state after switch_chat came back empty, the same
+# call ~5s later returned the real reply). When the first extraction
+# on a chat page finds nothing, _extract_replies_patient re-runs it
+# every RESPONSES_WAIT_INTERVAL seconds until a reply appears or
+# RESPONSES_WAIT_TIMEOUT elapses; an empty result after the full
+# wait is still reported truthfully. The home/new-chat page never
+# waits (it legitimately has no replies yet).
+RESPONSES_WAIT_TIMEOUT = 12.0
+RESPONSES_WAIT_INTERVAL = 1.5
+
+
 # JS used by the auto-approve scan (_auto_approve_pass): gather
 # the facts _classify_dialog() decides from. Finds visible
 # confirmation containers (dialogs / modals / approval cards —
@@ -2175,6 +2191,11 @@ class GeminiDriver:
 
     async def switch_chat(self, chat_id: str) -> dict:
         page = await self._page_for(chat_id)
+        # Wait out the conversation render (result discarded): a
+        # switch that returns before the replies exist makes the
+        # caller's first get_state race the render. On an
+        # already-rendered page this is a single extraction.
+        await self._extract_replies_patient(page)
         return {"chat_id": chat_id, "url": page.url,
                 "title": await page.title()}
 
@@ -2387,6 +2408,40 @@ class GeminiDriver:
         is generating. UNVERIFIED selector, as before."""
         return await page.locator(SEL_STOP_BUTTON).count() > 0
 
+    async def _extract_replies_once(self, page: Page) -> list[str]:
+        """One reply-extraction pass; a JS failure reads as no
+        replies yet, never as a crash."""
+        try:
+            return await page.evaluate(_RESPONSES_JS) or []
+        except Exception:  # noqa: BLE001 - report empty, not a crash
+            return []
+
+    async def _extract_replies_patient(
+            self, page: Page) -> tuple[list[str], int]:
+        """Extract replies, waiting out the conversation render on
+        existing-chat pages. Returns (replies, extraction_attempts).
+
+        The first pass is immediate: a page whose replies are already
+        rendered costs exactly one extraction. Only when it finds
+        nothing AND the URL is a chat page (/app/<id>) do we poll —
+        every RESPONSES_WAIT_INTERVAL seconds until a reply appears
+        or RESPONSES_WAIT_TIMEOUT elapses. The home/new-chat page
+        never waits. An empty list after the full wait is a truthful
+        result (a chat with no model reply yet), just no longer a
+        race artifact."""
+        replies = await self._extract_replies_once(page)
+        attempts = 1
+        if replies or await self._current_chat_id(page) is None:
+            return replies, attempts
+        deadline = time.monotonic() + RESPONSES_WAIT_TIMEOUT
+        while time.monotonic() < deadline:
+            await asyncio.sleep(RESPONSES_WAIT_INTERVAL)
+            replies = await self._extract_replies_once(page)
+            attempts += 1
+            if replies:
+                break
+        return replies, attempts
+
     async def get_state(self, chat_id: str) -> dict:
         page = await self._page_for(chat_id)
         generating = await self._is_generating(page)
@@ -2396,11 +2451,16 @@ class GeminiDriver:
         # inside it), inflating response_count and risking an inner
         # fragment as "the reply". all_replies is included so a wrong
         # extraction is diagnosable from the tool result alone.
-        replies: list[str] = []
-        try:
-            replies = await page.evaluate(_RESPONSES_JS)
-        except Exception:  # noqa: BLE001 - report empty, not a crash
-            replies = []
+        # On an existing chat the extraction is patient (see
+        # _extract_replies_patient): the conversation may still be
+        # rendering when we arrive.
+        replies, attempts = await self._extract_replies_patient(page)
+        if attempts > 1:
+            # The wait means the page was still rendering when we
+            # arrived, so the Stop-button sample above may predate
+            # the render too; re-sample it (same check, not a new
+            # state source) before classifying.
+            generating = await self._is_generating(page)
         latest = replies[-1] if replies else ""
         result = {
             "chat_id": chat_id,
