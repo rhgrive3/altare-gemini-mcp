@@ -31,8 +31,13 @@ Env vars:
   JOBS_FILE    jobs-ledger path (default /data/jobs.json — under the
                data folder so send/state history survives redeploys)
   APPROVALS_FILE approvals-log path (default /data/approvals.json —
-               under the data folder; every auto-approved dialog is
+               under the data folder; every approved dialog is
                recorded there, see gemini_get_approvals)
+  PENDING_FILE pending-approvals store path (default
+               /data/pending_approvals.json — under the data folder;
+               dialogs detected but NOT auto-approved are recorded
+               there for human review, see
+               gemini_get_pending_approvals / gemini_approve)
   DATA_DIR     the Altare data folder (default: resolved as the
                common parent of PROFILE_DIR / ACCOUNTS_DIR, i.e.
                /data); only used by the server_disk_usage /
@@ -98,6 +103,7 @@ from gemini_driver import (
     sanitize_account_label,
 )
 from approvals_log import ApprovalsLog
+from pending_approvals import PendingApprovals
 from core_guard import disable_core_dumps, sweep_core_dumps
 from disk_tools import (
     build_usage_report,
@@ -141,6 +147,8 @@ UPLOAD_DIR = os.environ.get("UPLOAD_DIR", "/data/files")
 JOBS_FILE = os.environ.get("JOBS_FILE", "/data/jobs.json")
 APPROVALS_FILE = os.environ.get("APPROVALS_FILE",
                                 "/data/approvals.json")
+PENDING_FILE = os.environ.get("PENDING_FILE",
+                              "/data/pending_approvals.json")
 WATCH_FILE = os.environ.get("WATCH_FILE", "/data/watch.json")
 WATCHER_ENABLED = parse_watcher_enabled(os.environ.get("WATCHER"))
 PORT = int(os.environ.get("PORT", "8000"))
@@ -197,10 +205,16 @@ mcp = FastMCP("gemini-remote", auth=verifier, lifespan=_app_lifespan)
 # approvals_log.py). Recording is best-effort by design — a log
 # failure never fails the click it records.
 approvals_log = ApprovalsLog(APPROVALS_FILE)
+# Pending-approvals store (dialogs detected but NOT auto-approved,
+# queued for human review; see pending_approvals.py). Recording is
+# best-effort by design — a store failure never fails the state
+# pass that observed the dialog.
+pending_store = PendingApprovals(PENDING_FILE)
 registry = DriverRegistry(accounts_dir=ACCOUNTS_DIR,
                           legacy_profile_dir=PROFILE_DIR,
                           headless=HEADLESS,
-                          approvals_log=approvals_log)
+                          approvals_log=approvals_log,
+                          pending_store=pending_store)
 # Back-compat alias: the default account's driver (created, NOT
 # launched). Everything else should go through the registry with an
 # explicit account label.
@@ -988,25 +1002,120 @@ async def gemini_get_history(account: str = "default",
 @mcp.tool
 async def gemini_get_approvals(account: str = "",
                                chat_id: str = "") -> dict:
-    """List auto-approved dialogs from the approvals log (newest
-    first): every approval button the auto-approve mechanism has
-    clicked, as {account, chat_id, button_text, dialog_text,
-    matched_actions, at}. matched_actions records which
+    """List approved dialogs from the approvals log (newest
+    first): every approval button clicked through this server,
+    as {account, chat_id, button_text, dialog_text,
+    matched_actions, actor, at}. matched_actions records which
     whitelisted action words the dialog named (empty for a
-    generic ask).
+    generic ask). actor says WHO approved: "auto" — the
+    auto-approve mechanism clicked it; "manual" — a human
+    approved a pending dialog via gemini_approve (the entry then
+    also carries approval_id, the pending entry it came from).
 
-    This is the audit trail for AUTO_APPROVE — if the driver
-    clicked it, it is recorded here. Reads DISK only — it works
-    while every browser is down. Pass account="" (default) for
-    all accounts, or one account label; chat_id narrows to one
-    chat. Dialogs that were detected but NOT auto-approved
-    (payment / consent / credential / destructive, or clicking
-    disabled) are not logged here — they surface as
-    pending_dialog in gemini_get_state results instead."""
+    This is the audit trail for approvals — if a button was
+    clicked through this server, it is recorded here. Reads DISK
+    only — it works while every browser is down. Pass account=""
+    (default) for all accounts, or one account label; chat_id
+    narrows to one chat. Dialogs that were detected but NOT
+    approved (payment / consent / credential / destructive, or
+    clicking disabled) are not logged here — they are recorded
+    in the pending-approvals store instead (see
+    gemini_get_pending_approvals)."""
     try:
         label = sanitize_account_label(account) if account else None
         entries = approvals_log.list_entries(label, chat_id or None)
         return {"count": len(entries), "approvals": entries}
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+
+
+@mcp.tool
+async def gemini_get_pending_approvals(account: str = "",
+                                       chat_id: str = "") -> dict:
+    """List dialogs that are waiting for a HUMAN approval
+    decision (newest blockers last — longest-waiting first).
+
+    Every state pass (gemini_get_state, a send's observation, a
+    watcher poll) that surfaces a dialog it must NOT auto-approve
+    records it in the pending-approvals store: {id, account,
+    chat_id, dialog_text, button_labels, reason, first_seen,
+    last_seen, seen_count, age_seconds}. reason is why the
+    auto-approver refused: "payment", "account_consent",
+    "destructive", "action_not_whitelisted",
+    "auto_approve_disabled", "auto_approve_pass_cap", ...
+
+    Reads DISK only — no browser is launched; presence is as of
+    each entry's last_seen (a dialog leaves the list when a later
+    state pass on its chat finds it gone, or when it is approved
+    via gemini_approve). Pass account="" (default) for all
+    accounts, or one account label; chat_id narrows to one
+    chat. Approve one with gemini_approve(approval_id=<id>)."""
+    try:
+        label = sanitize_account_label(account) if account else None
+        entries = pending_store.list_pending(label, chat_id or None)
+        return {"count": len(entries), "pending": entries,
+                "note": "presence is as of each entry's last_seen; "
+                        "entries are recorded when a state pass "
+                        "(get_state, a send, or a watcher poll) "
+                        "observes the dialog, and cleared when a "
+                        "later pass on that chat finds no pending "
+                        "dialog"}
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+
+
+@mcp.tool
+async def gemini_approve(approval_id: str) -> dict:
+    """Approve ONE pending approval dialog, as a human decision.
+
+    approval_id comes from gemini_get_pending_approvals. The
+    chat is reopened on the entry's account and its dialogs are
+    rescanned: if the recorded dialog is still there, its
+    approve button is clicked and the click is recorded in the
+    approvals log (see gemini_get_approvals) with actor "manual"
+    and this approval_id; the pending entry is marked approved.
+
+    HARD exclusions still refuse — even for a human approving
+    through this tool: an auth page (accounts.google.com), a
+    visible password/OTP input, or a dialog carrying payment /
+    account-consent / destructive wording returns
+    error_kind "hard_excluded" with the classifier's reason and
+    clicks NOTHING (the entry stays pending; resolve those in
+    the Gemini UI itself). If the dialog is no longer present,
+    the entry is marked gone and the result is
+    {approved: false, reason: "dialog_gone"}. If the chat cannot
+    be opened, the result carries the taxonomy error_kind and
+    the entry stays pending."""
+    try:
+        entry = pending_store.get(approval_id)
+        if entry is None:
+            return {"approved": False,
+                    "error": "ApprovalNotFound",
+                    "detail": f"no pending-approvals entry with "
+                              f"id {approval_id!r}",
+                    "error_kind": "unknown"}
+        if entry.get("status") != "pending":
+            return {"approved": False,
+                    "approval_id": approval_id,
+                    "reason": f"entry_{entry.get('status')}",
+                    "entry": entry}
+        label = entry.get("account") or "default"
+        chat_id = entry.get("chat_id")
+        try:
+            result = await registry.get(label) \
+                .approve_pending_dialog(chat_id, entry)
+        except LoginRequired as exc:
+            return _err(exc)
+        except Exception as exc:  # noqa: BLE001
+            # The chat could not be opened / scanned: the entry
+            # stays pending for a later attempt.
+            return {"approved": False, "approval_id": approval_id,
+                    **_err(exc)}
+        if result.get("approved"):
+            pending_store.set_status(approval_id, "approved")
+        elif result.get("reason") == "dialog_gone":
+            pending_store.set_status(approval_id, "gone")
+        return _with_launch_report(label, result)
     except Exception as exc:  # noqa: BLE001
         return _err(exc)
 
