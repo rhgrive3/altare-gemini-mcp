@@ -546,7 +546,12 @@ async def browser_status() -> dict:
     historical shape of this tool). "accounts" maps every known
     account label to its own status snapshot; accounts whose
     browser is down are reported from disk state only — nothing is
-    launched just to build this report."""
+    launched just to build this report. Every account entry also
+    carries "pages": every open tab of that account's context as
+    {url, region_wall}, and the top level carries "server":
+    {pid, headless, tool_count} — session-comparison diagnostics
+    so two MCP clients can verify they are connected to the same
+    server process and the same browsers, tab for tab."""
     try:
         result = await registry.get("default").status()
         accounts = {}
@@ -555,8 +560,14 @@ async def browser_status() -> dict:
                 accounts[label] = result
             else:
                 accounts[label] = await registry.snapshot(label)
+        try:
+            tool_count = len(await mcp.list_tools())
+        except Exception:  # noqa: BLE001 - diagnostics only
+            tool_count = None
         return {**result, "accounts": accounts,
-                "zombies_swept_total": registry.zombies_swept_total}
+                "zombies_swept_total": registry.zombies_swept_total,
+                "server": {"pid": os.getpid(), "headless": HEADLESS,
+                           "tool_count": tool_count}}
     except Exception as exc:  # noqa: BLE001 - surface, don't crash the tool
         return _err(exc)
 
@@ -1224,7 +1235,8 @@ async def server_cleanup_caches() -> dict:
 async def gemini_health(account: str = "default") -> dict:
     """Classify one account's health from its live page:
     "ok" / "logged_out" / "browser_down" / "browser_crash" /
-    "generating" / "usage_limit" / "disk_full" / "unknown", plus
+    "region_restricted" / "generating" / "usage_limit" /
+    "disk_full" / "unknown", plus
     the facts the classification used (logged_in, generating,
     usage_limit_detected) and "error_kind" from the shared error
     taxonomy (supervision.ERROR_KINDS) — the same vocabulary
@@ -1236,7 +1248,12 @@ async def gemini_health(account: str = "default") -> dict:
     PID/memory readings (disk_tools.read_cgroup_resources) so a
     launch failure can be attributed to the PID budget vs memory
     from data. NEVER launches a browser — a down browser is
-    reported as browser_down."""
+    reported as browser_down. "region_restricted" is the class
+    for Gemini's region wall ("not available in your country"):
+    the page is up but Google refuses service for the server's
+    egress region; the result's region_restricted fact is true
+    and logged_in stays null — the wall proves nothing about
+    login."""
     try:
         label = sanitize_account_label(account)
         result = await registry.get(label).health()
