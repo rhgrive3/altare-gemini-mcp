@@ -124,7 +124,7 @@ def main():
         with open(path, encoding="utf-8") as fh:
             on_disk = json.load(fh)
         check("on-disk shape", sorted(on_disk.keys()),
-              ["accounts", "version"])
+              ["accounts", "cursors", "fingerprints", "version"])
 
         # -- corruption tolerance ------------------------------------------
         with open(path, "wb") as fh:

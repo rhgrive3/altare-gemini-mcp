@@ -2,7 +2,7 @@
 
 Unit-level, from fixtures — no browser:
   - GeminiDriver._classify_health: every class, and the precedence
-    rules (browser_down > crashed > usage_limit > logged_out >
+    rules (browser_down > browser_crash > usage_limit > logged_out >
     generating > ok > unknown)
   - GeminiDriver._text_shows_usage_limit: English + Japanese
     markers hit; ordinary page text (incl. a bare "limit" in help
@@ -55,7 +55,7 @@ def main():
     check("ok", classify(facts()), "ok")
     check("browser_down", classify(facts(browser_up=False)),
           "browser_down")
-    check("crashed", classify(facts(page_alive=False)), "crashed")
+    check("browser_crash", classify(facts(page_alive=False)), "browser_crash")
     check("usage_limit", classify(facts(usage_limit=True)),
           "usage_limit")
     check("logged_out", classify(facts(logged_in=False)),
@@ -69,12 +69,12 @@ def main():
           "unknown")
 
     # -- precedence --------------------------------------------------------
-    check("down beats crashed+limit",
+    check("down beats crash+limit",
           classify(facts(browser_up=False, page_alive=False,
                          usage_limit=True)), "browser_down")
-    check("crashed beats limit",
+    check("crash beats limit",
           classify(facts(page_alive=False, usage_limit=True)),
-          "crashed")
+          "browser_crash")
     check("limit beats logged_out",
           classify(facts(usage_limit=True, logged_in=False)),
           "usage_limit")

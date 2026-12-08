@@ -15,7 +15,7 @@ Unit checks (no server, no browser):
 
 TestClient smoke (in-process MCP, throwaway token, tmp profile
 dirs — no browser is ever launched):
-  - tools/list -> 31 tools, incl. accounts_overview, and the gemini
+  - tools/list -> 35 tools, incl. accounts_overview, and the gemini
     tools carry an "account" parameter
   - browser_status -> top-level default-account fields PLUS an
     "accounts" map that includes "default"
@@ -197,17 +197,25 @@ def smoke_checks(tmp):
             check(f"call {name} status", resp.status_code, 200)
             return _tool_result(_result_payload(resp))
 
-        # tools/list: 31 tools, accounts_overview present, account
+        # tools/list: 35 tools, accounts_overview present, account
         # param on the gemini tools.
         r = client.post("/mcp",
                         json={"jsonrpc": "2.0", "id": 2,
                               "method": "tools/list", "params": {}},
                         headers=headers)
         tools = _result_payload(r)["result"]["tools"]
-        check("smoke tools/list count", len(tools), 31)
+        check("smoke tools/list count", len(tools), 35)
         by_name = {t["name"]: t for t in tools}
         check("gemini_get_watch present",
               "gemini_get_watch" in by_name, True)
+        check("gemini_batch_status present",
+              "gemini_batch_status" in by_name, True)
+        check("gemini_wait_event present",
+              "gemini_wait_event" in by_name, True)
+        check("gemini_get_delta present",
+              "gemini_get_delta" in by_name, True)
+        check("gemini_get_model present",
+              "gemini_get_model" in by_name, True)
         check("server_disk_usage present",
               "server_disk_usage" in by_name, True)
         check("server_cleanup_caches present",
@@ -227,6 +235,10 @@ def smoke_checks(tmp):
                      "gemini_get_agents", "gemini_get_approvals"):
             props = by_name[name]["inputSchema"].get("properties", {})
             check(f"{name} has account param", "account" in props, True)
+        send_props = by_name["gemini_send_prompt"]["inputSchema"] \
+            .get("properties", {})
+        check("gemini_send_prompt has strict_model param",
+              "strict_model" in send_props, True)
 
         # browser_status: legacy top-level fields + accounts map.
         status = call("browser_status", {}, 3)
