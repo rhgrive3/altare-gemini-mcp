@@ -83,7 +83,8 @@ def main():
                    encoding="utf-8").read()
         import re
         for name in ("_MODELS_JS", "_USER_MESSAGES_JS",
-                     "_ACCOUNT_CHIP_JS"):
+                     "_ACCOUNT_CHIP_JS", "_MODEL_PICKER_TEXT_JS",
+                     "_MODEL_PICKER_TAG_JS"):
             m = re.search(name + r' = """([\s\S]*?)"""', src)
             assert m, f"{name} not found"
             proc = subprocess.run(

@@ -8,11 +8,14 @@
     / completed_at read from the entry's own lines; fields the
     entry does not show stay null; a running agent never gets a
     result_excerpt
-  - verify_model (P0-4): already-selected verifies with no
-    option click; a different selection is switched and verified
-    on the re-read; an unreadable/empty menu never verifies
-  - get_current_model (P0-4): the picker's selection, verified
-    flag honest when the picker cannot be read
+  - verify_model (P0-4): the closed picker's own label
+    (picker-primary-text) verifies with no click when it already
+    names the requested model; a different selection is switched
+    via the menu and verified on the re-read (picker label first,
+    menu as fallback); an unreadable picker never verifies
+  - get_current_model (P0-4): the picker's selection — the
+    label read verifies on its own; verified flag honest when
+    the picker cannot be read at all
   - send_prompt strict_model (P0-4): with an unverifiable picker
     the send aborts with ModelUnverified and the composer is
     NEVER touched (nothing typed, nothing posted)
@@ -202,8 +205,9 @@ class PickerLocator:
 
 
 class OptionLocator:
-    def __init__(self, page):
+    def __init__(self, page, text=""):
         self.page = page
+        self.text = text
 
     @property
     def first(self):
@@ -214,6 +218,8 @@ class OptionLocator:
 
     async def click(self, timeout=None):
         self.page.option_clicks += 1
+        if self.page.option_applies:
+            self.page.apply_selection(self.text)
 
 
 class ExplodingLocator:
@@ -246,31 +252,72 @@ class FakeKeyboard:
 
 
 class ModelPage:
-    """Serves a queue of _MODELS_JS menu reads (last repeats)."""
+    """Serves a queue of _MODELS_JS menu reads (last repeats)
+    plus the picker-primary-text facts for the CLOSED picker:
+    the span shows `selection` (initially the first menu's
+    checked item, or `primary_label` when given — the latter
+    models a readable label with an unreadable menu). Clicking
+    an option applies it as the new selection (label + later
+    menu reads) unless option_applies is False."""
 
-    def __init__(self, menus, picker_present=True):
+    def __init__(self, menus, picker_present=True,
+                 option_applies=True, primary_label=None):
         self.url = CHAT_URL
         self._menus = list(menus)
         self.picker_present = picker_present
+        self.option_applies = option_applies
         self.picker_clicks = 0
         self.option_clicks = 0
         self.composer_touched = False
         self.keyboard = FakeKeyboard()
+        self.selection = primary_label
+        if self.selection is None:
+            for m in self._menus:
+                for item in m:
+                    if item.get("selected"):
+                        self.selection = item["label"]
+                        break
+                if self.selection is not None:
+                    break
+
+    def apply_selection(self, text):
+        labels = []
+        for m in self._menus:
+            for item in m:
+                if item["label"] not in labels:
+                    labels.append(item["label"])
+        if text not in labels:
+            labels.append(text)
+        self.selection = text
+        self._menus = [[{"label": label,
+                         "selected": label == text}
+                        for label in labels]]
+
+    def picker_facts(self):
+        if not self.picker_present or self.selection is None:
+            return []
+        return [{"text": self.selection, "clickable": True,
+                 "top": 438.0}]
 
     async def evaluate(self, js, arg=None):
         if js is gemini_driver._MODELS_JS:
             if len(self._menus) > 1:
                 return self._menus.pop(0)
             return self._menus[0] if self._menus else []
+        if js is gemini_driver._MODEL_PICKER_TEXT_JS:
+            return self.picker_facts()
+        if js is gemini_driver._MODEL_PICKER_TAG_JS:
+            return bool(self.picker_facts())
         raise AssertionError(f"unexpected evaluate: {js!r}")
 
     def locator(self, selector):
-        if selector == gemini_driver.SEL_MODEL_PICKER:
+        if selector in (gemini_driver.SEL_MODEL_PICKER,
+                        gemini_driver.SEL_MODEL_PICKER_TAGGED):
             return PickerLocator(self, self.picker_present)
         return ExplodingLocator(self)
 
     def get_by_text(self, text, exact=False):
-        return OptionLocator(self)
+        return OptionLocator(self, text)
 
     async def wait_for_timeout(self, ms):
         pass
@@ -305,7 +352,8 @@ async def verify_model_checks():
 
     # Switch clicked but the re-read disagrees: NOT verified.
     page = ModelPage([menu(("Hydrogen", True), ("Neon", False)),
-                      menu(("Hydrogen", True), ("Neon", False))])
+                      menu(("Hydrogen", True), ("Neon", False))],
+                     option_applies=False)
     out = await driver.verify_model(page, "Neon")
     check("unconfirmed switch does not verify",
           out["verified"], False)
@@ -345,6 +393,64 @@ async def verify_model_checks():
     print("ok: verify_model / get_current_model")
 
 
+async def picker_label_checks():
+    """The picker-primary-text path (CALIBRATED live 2026-12-08):
+    the closed picker's label is the primary evidence."""
+    driver = make_driver(StatePage([]))
+    choose = GeminiDriver._choose_picker_candidate
+
+    # Candidate preference: clickable beats bare, lowest wins
+    # among peers, DOM order breaks ties, garbage is skipped.
+    facts = [{"text": "Hydrogen", "clickable": False, "top": 900},
+             {"text": "Neon", "clickable": True, "top": 100},
+             {"text": "Other", "clickable": True, "top": 438}]
+    check("candidate: clickable + lowest preferred",
+          choose(facts), 2)
+    check("candidate: bare spans still usable",
+          choose([{"text": "Neon", "clickable": False,
+                   "top": 10}]), 0)
+    check("candidate: empty/garbage -> None",
+          choose([{"text": "  "}, "junk", None, {}]), None)
+    check("candidate: no facts -> None", choose([]), None)
+    check("candidate: missing top tolerated",
+          choose([{"text": "Neon", "clickable": True}]), 0)
+
+    # Label readable, menu unreadable ([] reads): the label alone
+    # verifies a matching strict request — no click at all.
+    page = ModelPage([[]], primary_label="Neon")
+    out = await driver.verify_model(page, "Neon")
+    check("label-only verify: verified", out["verified"], True)
+    check("label-only verify: selected", out["selected"], "Neon")
+    check("label-only verify: no picker click",
+          page.picker_clicks, 0)
+    check("label-only verify: no option click",
+          page.option_clicks, 0)
+
+    # Label names a DIFFERENT model and the menu does not offer
+    # the requested one: no verification, no click.
+    page = ModelPage([menu(("Hydrogen", True))])
+    out = await driver.verify_model(page, "Neon")
+    check("label mismatch + absent option: unverified",
+          out["verified"], False)
+    check("label mismatch: selected reports the label",
+          out["selected"], "Hydrogen")
+    check("label mismatch: no option click",
+          page.option_clicks, 0)
+
+    # get_current_model from the label alone (menu reads empty).
+    page = ModelPage([[]], primary_label="Neon")
+    driver2 = make_driver(page)
+    out = await driver2.get_current_model("abc123def456")
+    check("get_current_model label-only: selected",
+          out["selected_model"], "Neon")
+    check("get_current_model label-only: verified",
+          out["verified"], True)
+    check("get_current_model label-only: no options invented",
+          out["options_visible"], [])
+
+    print("ok: picker-primary-text label path")
+
+
 async def strict_abort_checks():
     # Menu reads empty -> the picker cannot be verified -> the
     # send must abort BEFORE the composer is touched.
@@ -372,6 +478,30 @@ async def strict_abort_checks():
     check("strict abort never touched the composer",
           page.composer_touched, False)
 
+    # Label names a different model and the menu cannot offer
+    # the requested one -> same abort, composer untouched.
+    page = ModelPage([menu(("Hydrogen", True))])
+    driver = make_driver(page)
+
+    async def page_for2(chat_id, _p=page):
+        return _p
+
+    async def logged_in2(_p):
+        return True
+
+    driver._page_for = page_for2
+    driver._detect_login = logged_in2
+    raised = None
+    try:
+        await driver.send_prompt("abc123def456", "do not send",
+                                 model="Neon", strict_model=True)
+    except ModelUnverified as exc:
+        raised = exc
+    check_true("strict abort (label mismatch) raises",
+               raised is not None)
+    check("strict abort (label mismatch): composer untouched",
+          page.composer_touched, False)
+
     print("ok: strict_model abort")
 
 
@@ -379,6 +509,7 @@ def main():
     asyncio.run(state_separation_checks())
     agent_detail_checks()
     asyncio.run(verify_model_checks())
+    asyncio.run(picker_label_checks())
     asyncio.run(strict_abort_checks())
     print("all supervision driver checks passed")
 
