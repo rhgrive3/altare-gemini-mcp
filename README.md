@@ -647,6 +647,8 @@ from its Task-mode agents:
 | `DATA_DIR` | no | (parent of `PROFILE_DIR`) | The data folder the disk tools (`server_disk_usage` / `server_cleanup_caches`) report on. Defaults to the common parent of `PROFILE_DIR` / `ACCOUNTS_DIR`, i.e. `/data`; set it only for non-standard layouts. |
 | `AUTO_APPROVE` | no | `1` | `1` = the driver clicks Gemini in-app approval prompts itself (strict scope — never auth pages, credential inputs, payment/consent/destructive dialogs; those surface as `pending_dialog`). `0` disables clicking; detection and `pending_dialog` reporting still work. |
 | `MAX_BROWSERS` | no | `2` | STRICT cap on simultaneously running account browsers. Before a launch that would exceed the cap, the least-recently-used **idle** browsers are closed (idle = every open chat provably finished — no generating parent, no running sub-agent, no pending approval dialog — and not in login mode; anything unverifiable counts as busy). If NO running browser is evictable, the launch is REFUSED with `error_kind: browser_capacity_reached` — it never launches into a full house anymore. Cap check + launch are serialised under one registry lock, so concurrent launches cannot overshoot together. Profiles on disk are unlimited — only *running* browsers are capped. Tool results report closures as `closed_idle_browsers` and thread-exhaustion retries as `launch_retried`. |
+| `LEAN_CHROME` | no | `1` | Lean Chrome launch flags: `--renderer-process-limit=2`, `--process-per-site`, `--num-raster-threads=1`, `--disable-sync`, plus a merged `--disable-features` — trims the per-browser pid/thread count (the container's `pids_max` is 512 and one busy Chrome costs ~200). Applied to headless and headed launches alike; switches Playwright already passes are deduped, never duplicated. `0` restores stock launch flags. |
+| `BROWSER_IDLE_CLOSE_MINUTES` | no | `15` | Idle reaper: a running browser with no operation for this many minutes is closed when provably idle (cap-grade proof) — never a watched account, never the login handover. Reporting (`browser_status`/health) does not count as an operation. `0` disables; driven by the resident watcher, so `WATCHER=0` disables it too. |
 | `PORT` | no | `8000` | Listen port (Altare injects its own for Docker Apps). |
 | `HEADLESS` | no | `1` | `0` = headed mode for the login handover (with noVNC, below). |
 | `BROWSER_CHANNEL` | no | `chrome` | Browser binary: real Google Chrome (installed in the image) — Google sign-in blocks Playwright's bundled Chromium. `chromium` = bundled Chromium fallback. One profile must never mix the two. |
@@ -789,6 +791,36 @@ selectable per tool call via the `account` parameter:
   lazily on its next use. So the practical ceiling is: unlimited
   logged-in accounts stored, ~2 browsers actually running at any
   moment.
+- **Lean launch flags (`LEAN_CHROME`, default on).** The binding
+  resource is not RAM but the container's cgroup `pids_max` of
+  512: Chrome's cost is renderer processes and the thread pools
+  every process spawns (measured: idle server ~11 pids; two
+  lightly-used browsers + server = 423 pids at ~1.5/4.7 GiB
+  memory). Every launch — headless and the headed login handover
+  alike — therefore adds `--renderer-process-limit=2`,
+  `--process-per-site`, `--num-raster-threads=1`,
+  `--disable-sync`, and a merged `--disable-features` (Translate,
+  InterestFeedContentSuggestions, …) on top of Playwright's own
+  defaults; switches Playwright already passes are not
+  duplicated, and its disabled-features list is merged into, not
+  replaced. `--single-process`/`--no-zygote` are deliberately not
+  used (unstable / process-model changes). Set `LEAN_CHROME=0`
+  to restore stock launch flags.
+- **Idle reaper (`BROWSER_IDLE_CLOSE_MINUTES`, default 15).**
+  Independently of the cap, a running browser with **no
+  operation** for that many minutes is closed when it is
+  provably idle — the same strict proof as the cap (no
+  generating chat or sub-agent, no pending approval dialog,
+  nothing unverifiable) — plus two exclusions: an account with
+  a chat in the resident watcher's watch set is never reaped,
+  and neither is the login handover. Pure reporting
+  (`browser_status`, health) does not count as an operation, so
+  looking at an account cannot keep its browser alive. Closures
+  are logged as `[idle-close] account=<label> after N min`; a
+  reaped account relaunches lazily on its next operation, so
+  idle accounts hold no pids between workflows. `0` disables
+  the reaper; it is driven by the resident watcher, so
+  `WATCHER=0` disables it too.
 
 ## Connecting from ChatGPT
 
