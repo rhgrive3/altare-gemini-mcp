@@ -488,6 +488,165 @@ def parse_auto_approve(raw: str | None) -> bool:
     return str(raw).strip().lower() not in ("0", "false", "no", "off")
 
 
+def parse_lean_chrome(raw: str | None) -> bool:
+    """LEAN_CHROME env value -> bool.
+
+    Default ON (see lean_launch_args: the container's cgroup
+    pids_max is 512 and one busy Chrome costs ~200 of them in
+    renderer processes and per-process thread pools); only an
+    explicit 0/false/no/off restores the stock launch flags."""
+    if raw is None:
+        return True
+    return str(raw).strip().lower() not in ("0", "false", "no", "off")
+
+
+def parse_browser_idle_close_minutes(raw: str | None) -> float:
+    """BROWSER_IDLE_CLOSE_MINUTES env value -> the idle-close
+    threshold (minutes) for the registry's idle reaper
+    (DriverRegistry.close_idle_browsers).
+
+    Default 15. Junk falls back to the default. Zero or negative
+    DISABLES the reaper rather than meaning "close immediately":
+    a 0-minute threshold would tear browsers down between
+    back-to-back operations of the same workflow."""
+    if raw is None:
+        return 15.0
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return 15.0
+    return max(0.0, value)
+
+
+# ---------------------------------------------------------------------------
+# Lean Chrome launch flags (LEAN_CHROME, default on).
+#
+# Why: the Altare container's cgroup pids_max is 512 and Chrome's
+# cost is dominated by process/thread COUNT, not RAM (measured
+# live 2026-12-09: idle server ~11 pids; two lightly-used browsers
+# plus the server = 423 pids, memory only ~1.5/4.7 GiB). Every
+# renderer process and every Chrome service process spawns its
+# own thread pools, so a stock launch of one account's browser
+# costs ~200 pids. The lean set trims the multipliers:
+# renderer-process-limit + process-per-site consolidate page
+# renderers, num-raster-threads shrinks the raster pool, and the
+# disabled features/switches below remove background subsystems
+# the Gemini app never uses. --single-process and --no-zygote
+# would cut deeper and are deliberately NOT used: single-process
+# Chrome is unstable (one renderer crash kills the whole browser,
+# and it is unsupported upstream), and dropping the zygote
+# changes the process model Playwright's launch expects.
+#
+# Dedupe rules (Playwright 1.65.3, pinned in requirements.txt):
+# Playwright assembles the final command line as its OWN default
+# switches (chromiumSwitches) followed by our args, and Chrome
+# keeps the LAST value of a repeated switch. So:
+#   - a boolean switch Playwright already passes must not be
+#     repeated (it adds nothing): --disable-background-networking,
+#     --disable-component-update and --disable-default-apps are
+#     unconditional Playwright defaults — they are listed in
+#     LEAN_SWITCH_ARGS for completeness and dropped by the
+#     builder via _LEAN_ALREADY_DEFAULT;
+#   - --disable-features must be MERGED, never repeated: a second
+#     --disable-features switch would REPLACE Playwright's whole
+#     list, silently re-enabling what it disables for automation
+#     sanity (HttpsUpgrades, PaintHolding, ...). The builder
+#     emits ONE switch: Playwright's features + the lean ones.
+# ---------------------------------------------------------------------------
+
+# Playwright 1.65.3's own --disable-features list (chromiumSwitches
+# in the driver bundle; keep in sync with the requirements pin).
+PLAYWRIGHT_DISABLED_FEATURES = (
+    "AvoidUnnecessaryBeforeUnloadCheckSync",
+    "DestroyProfileOnBrowserClose",
+    "HttpsUpgrades",
+    "HttpsFirstBalancedModeAutoEnable",
+    "LensOverlay",
+    "MediaRouter",
+    "PaintHolding",
+    "ThirdPartyStoragePartitioning",
+    "AvoidCorsURLLoaderRestartOnRedirect",
+    "TcpPortRandomizationWin",
+    "OptimizationHints",
+    "NetworkTimeServiceQuerying",
+    "AimEnabled",
+    "PreconnectToSearch",
+    "msForceBrowserSignIn",
+    "msEdgeUpdateLaunchServicesPreferredVersion",
+    "CDPScreenshotNewSurface",
+)
+
+# Lean switch candidates, in the order they are considered. The
+# three marked below are already unconditional Playwright default
+# switches; the builder drops them (they still reach Chrome, via
+# Playwright) instead of duplicating them on the command line.
+LEAN_SWITCH_ARGS = (
+    "--renderer-process-limit=2",
+    "--process-per-site",
+    "--num-raster-threads=1",
+    "--disable-background-networking",  # Playwright default — deduped
+    "--disable-sync",
+    "--disable-component-update",       # Playwright default — deduped
+    "--disable-default-apps",           # Playwright default — deduped
+)
+
+# Switch names Playwright already passes on every launch, so the
+# lean builder never repeats them.
+_LEAN_ALREADY_DEFAULT = frozenset({
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-default-apps",
+})
+
+# Features the lean launch adds to --disable-features (merged
+# with Playwright's list by the builder; MediaRouter is already
+# in Playwright's list and dedupes out).
+LEAN_DISABLED_FEATURES = (
+    "Translate",
+    "MediaRouter",
+    "InterestFeedContentSuggestions",
+)
+
+
+def _switch_name(arg: str) -> str:
+    """The switch name of a Chrome arg: "--foo=bar" -> "--foo"."""
+    return arg.split("=", 1)[0]
+
+
+def lean_launch_args(existing_args=()) -> list[str]:
+    """The extra Chrome switches for a lean launch, deduped
+    against `existing_args` (the driver's own base list) and
+    against Playwright's defaults (see the block comment above):
+
+      - a candidate whose switch name already appears in
+        existing_args, or that Playwright passes unconditionally,
+        is dropped — the switch still reaches Chrome exactly once;
+      - --disable-features is emitted ONCE, merged from
+        Playwright's disabled features + any features an existing
+        --disable-features arg carries + the lean additions,
+        deduped, order-stable."""
+    seen = {_switch_name(arg) for arg in existing_args}
+    out: list[str] = []
+    for arg in LEAN_SWITCH_ARGS:
+        name = _switch_name(arg)
+        if name in seen or name in _LEAN_ALREADY_DEFAULT:
+            continue
+        out.append(arg)
+        seen.add(name)
+    features: list[str] = list(PLAYWRIGHT_DISABLED_FEATURES)
+    for arg in existing_args:
+        if _switch_name(arg) == "--disable-features":
+            for feat in arg.split("=", 1)[1].split(","):
+                feat = feat.strip()
+                if feat and feat not in features:
+                    features.append(feat)
+    for feat in LEAN_DISABLED_FEATURES:
+        if feat not in features:
+            features.append(feat)
+    out.append("--disable-features=" + ",".join(features))
+    return out
+
+
 def discover_account_labels(accounts_dir: str) -> list[str]:
     """All account labels known on disk: "default" (always — it
     resolves to the legacy dir or a fresh dir) plus every validly
@@ -1208,10 +1367,18 @@ def _crash_guarded(fn):
     raises a page-crash signature, invalidate the driver (tear
     the corpse down, record the crash) and RE-RAISE — the hitting
     call still reports error_kind browser_crash; the next call
-    relaunches. Non-crash errors pass through untouched."""
+    relaunches. Non-crash errors pass through untouched.
+
+    Every guarded call also notes driver activity (see
+    GeminiDriver.note_activity): the decorated methods are
+    exactly the browser-touching operations, so this one funnel
+    is what the idle reaper's "no operation in the last N
+    minutes" clock reads. Pure reporting (status / snapshot /
+    health) is NOT decorated and never counts as activity."""
 
     @functools.wraps(fn)
     async def wrapper(self, *args, **kwargs):
+        self.note_activity()
         try:
             return await fn(self, *args, **kwargs)
         except Exception as exc:  # noqa: BLE001 - re-raised
@@ -1339,6 +1506,7 @@ class GeminiDriver:
     def __init__(self, profile_dir: str, headless: bool = True,
                  browser_channel: str | None = None,
                  auto_approve: bool | None = None,
+                 lean_chrome: bool | None = None,
                  approvals_log=None, pending_store=None) -> None:
         self.profile_dir = profile_dir
         self.headless = headless  # base mode (env HEADLESS)
@@ -1419,6 +1587,24 @@ class GeminiDriver:
             auto_approve = parse_auto_approve(
                 os.environ.get("AUTO_APPROVE"))
         self.auto_approve = bool(auto_approve)
+        # Lean launch flags (see lean_launch_args): enabled
+        # unless LEAN_CHROME opts out (a constructor argument
+        # wins over the env). Read once here; _launch_once
+        # composes the switches per launch.
+        if lean_chrome is None:
+            lean_chrome = parse_lean_chrome(
+                os.environ.get("LEAN_CHROME"))
+        self.lean_chrome = bool(lean_chrome)
+        # Last-activity clock for the registry's idle reaper
+        # (DriverRegistry.close_idle_browsers): wall-clock time
+        # of the last browser-touching operation (every
+        # _crash_guarded method, via note_activity) or launch.
+        # None until the first one — a driver with no recorded
+        # activity is never reaped (unproven is busy, the same
+        # rule is_idle follows). Pure reporting (status /
+        # snapshot / health / is_idle itself) never updates it,
+        # so merely looking at a browser cannot keep it alive.
+        self._last_activity: float | None = None
         self._approvals_log = approvals_log
         # Pending-approvals store (pending_approvals.PendingApprovals
         # or None): every auto-approve pass records the dialogs it
@@ -1432,6 +1618,21 @@ class GeminiDriver:
         """True when this account's browser context is launched.
         Checking this never launches anything."""
         return self._ctx is not None
+
+    def note_activity(self, when: float | None = None) -> None:
+        """Record a browser-touching operation against this
+        driver *now* (or at `when`, for tests). Called by the
+        _crash_guarded decorator on every operation and by
+        _launch_once on a successful launch; the registry's idle
+        reaper reads it via last_activity. Sync and side-effect
+        free beyond the timestamp — safe from any caller."""
+        self._last_activity = time.time() if when is None else when
+
+    @property
+    def last_activity(self) -> float | None:
+        """Wall-clock time of this driver's last operation or
+        launch, or None when nothing has operated it yet."""
+        return self._last_activity
 
     @property
     def launch_in_progress(self) -> bool:
@@ -1622,6 +1823,14 @@ class GeminiDriver:
             ]
             viewport = {"width": self.VNC_WIDTH,
                         "height": self.VNC_HEIGHT}
+        if self.lean_chrome:
+            # Lean launch flags (LEAN_CHROME, default on — see
+            # lean_launch_args): trim renderer processes and
+            # per-process thread pools, the dominant pid cost in
+            # this 512-pid container. Composed against the final
+            # args list so nothing is duplicated; headed launches
+            # (the login handover, same method) get them too.
+            args += lean_launch_args(args)
         ctx_kwargs: dict = {}
         if self.browser_channel and self.browser_channel != "chromium":
             ctx_kwargs["channel"] = self.browser_channel
@@ -1667,6 +1876,11 @@ class GeminiDriver:
             pages = []
         for page in pages:
             self._watch_page(page)
+        # A launch is activity for the idle reaper: the browser
+        # exists because an operation wanted it, and the reaper's
+        # clock starts from here even before that operation's own
+        # decorator note lands.
+        self.note_activity()
 
     async def close(self) -> None:
         # Our own teardown: mark it so the context-close event
@@ -4691,12 +4905,22 @@ class DriverRegistry:
     anyway with a warning in its result (no deadlock, no refusal).
     Closed accounts keep their profile on disk and relaunch lazily
     on next use.
+
+    Idle reaper (BROWSER_IDLE_CLOSE_MINUTES, default 15):
+    independently of the cap, close_idle_browsers() closes a
+    running browser that has had NO operation for that long and
+    is provably idle (the cap's is_idle proof, plus: no chat of
+    the account in the watcher's watch set, never the login
+    handover). The resident watcher drives it periodically; a
+    reaped browser relaunches on next use, so idle accounts do
+    not hold their ~200 pids between workflows.
     """
 
     def __init__(self, accounts_dir: str, legacy_profile_dir: str,
                  headless: bool = True,
                  browser_channel: str | None = None,
                  max_browsers: int | None = None,
+                 idle_close_minutes: float | None = None,
                  approvals_log=None, pending_store=None) -> None:
         self.accounts_dir = accounts_dir
         self.legacy_profile_dir = legacy_profile_dir
@@ -4714,6 +4938,15 @@ class DriverRegistry:
             max_browsers = parse_max_browsers(
                 os.environ.get("MAX_BROWSERS"))
         self.max_browsers = max(1, int(max_browsers))
+        # Idle-reaper threshold (BROWSER_IDLE_CLOSE_MINUTES,
+        # default 15; 0 disables): how long a running browser
+        # may go with NO operation before close_idle_browsers
+        # may close it (it must also be provably idle — see that
+        # method). Read from the env like the cap.
+        if idle_close_minutes is None:
+            idle_close_minutes = parse_browser_idle_close_minutes(
+                os.environ.get("BROWSER_IDLE_CLOSE_MINUTES"))
+        self.idle_close_minutes = float(idle_close_minutes)
         self._drivers: dict[str, GeminiDriver] = {}
         self._profile_dirs: dict[str, str] = {}
         self._login_account: str | None = None
@@ -4840,6 +5073,70 @@ class DriverRegistry:
         if not closed:
             return None
         return {"closed_idle_browsers": closed}
+
+    # -- idle reaper ---------------------------------------------------
+
+    async def close_idle_browsers(self, *, now: float | None = None,
+                                  watched_labels=()) -> list[str]:
+        """Close every running browser that has been untouched
+        for idle_close_minutes AND is provably idle — the idle
+        reaper. Driven periodically by the resident watcher
+        (watcher.py's idle_close_hook), which supplies
+        `watched_labels`: the accounts with a chat in its watch
+        set.
+
+        A browser is closed only when ALL of these hold:
+          - it is running and not in login-handover mode (and
+            its account is not the registry's handover account);
+          - its account has NO chat in the watch set (a watched
+            chat is being polled to completion; its browser is
+            the watcher's instrument and stays);
+          - the driver's last-activity clock (operations +
+            launches — see GeminiDriver.note_activity) is at
+            least idle_close_minutes old. No recorded activity
+            counts as unproven and blocks the close;
+          - GeminiDriver.is_idle() proves it: no chat generating
+            (parent or sub-agent), no pending approval dialog,
+            the operation lock free, and every check verifiable
+            — anything unknown reads BUSY and blocks the close.
+
+        A closed browser relaunches lazily on its account's next
+        operation (the profile persists on disk), so a reaped
+        account costs one cold launch, never its login. Returns
+        the labels closed, in label order; each close is logged
+        as "[idle-close] account=<label> after N min". Disabled
+        (a no-op returning []) when idle_close_minutes <= 0."""
+        if self.idle_close_minutes <= 0:
+            return []
+        if now is None:
+            now = time.time()
+        threshold = self.idle_close_minutes * 60.0
+        watched = set(watched_labels)
+        closed: list[str] = []
+        for label in sorted(self._drivers):
+            if label in watched or label == self._login_account:
+                continue
+            driver = self._drivers[label]
+            if not driver.is_running or driver.in_login_mode:
+                continue
+            last = driver.last_activity
+            if last is None or now - last < threshold:
+                continue
+            try:
+                if not await driver.is_idle():
+                    continue
+            except Exception:  # noqa: BLE001 - unverifiable = busy
+                continue
+            try:
+                await driver.close()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[idle-close] closing {label!r} failed: "
+                      f"{exc!r}", flush=True)
+                continue
+            print(f"[idle-close] account={label} after "
+                  f"{(now - last) / 60.0:.0f} min", flush=True)
+            closed.append(label)
+        return closed
 
     # -- zombie / orphan Chrome sweep --------------------------------
 
