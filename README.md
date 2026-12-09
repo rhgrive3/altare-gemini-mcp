@@ -51,6 +51,7 @@ MCP client ──HTTPS──▶ Altare Docker App  https://<app>.go.altare.globa
 | `watcher.py` | Resident chat watcher: background poll loop + persisted watch set (`/data/watch.json`) behind `gemini_get_watch` — see "Resident watcher" below |
 | `supervision.py` | Pure supervision logic (no browser imports): the error taxonomy, `task_state` computation, snapshot diffing for `gemini_wait_event` / `gemini_get_delta`, delta cursors, send fingerprints — see "Supervision" below |
 | `session_activity.py` | MCP client-session activity tracker (activity-based session-end detection for the watcher's zombie sweep — FastMCP exposes no per-session close callback) |
+| `warp.py` | Optional WARP egress (off unless `WARP_ENABLED=1`): supervises the bundled `usque` tunnel (SOCKS5 on `127.0.0.1:11080`, account registered at runtime into `/data/warp`) and resolves the per-launch proxy decision behind a probe gate — see "WARP egress" below |
 | `Dockerfile` | Playwright Python base image + TigerVNC Xvnc; copies the vendored noVNC client from `novnc/` |
 | `research.md` | Altare / FastMCP / ChatGPT-connector research with sources |
 
@@ -479,6 +480,47 @@ race. Now:
   clients can verify they are connected to the same server
   process and looking at the same browsers, tab for tab.
 
+### WARP egress (optional, off by default)
+
+The wall above is an **egress** problem: the browsers are fine,
+but Google judges the server node's IP as an unsupported
+region — and on 2026-12-09 the flapping worsened until most
+accounts walled most of the time. `warp.py` tests the obvious
+countermeasure: route Chrome's traffic through **Cloudflare
+WARP** so it leaves from a different egress.
+
+- **Opt-in only**: `WARP_ENABLED=1` (or `true`). Unset, nothing
+  changes — no subprocess, no probe, no proxy.
+- **Client**: `usque` (unofficial WARP client, MASQUE
+  protocol) is baked into the image at build time — version
+  and sha256 pinned in the Dockerfile — and exposes the tunnel
+  as a SOCKS5 proxy on `127.0.0.1:11080`. A supervisor in
+  `warp.py` keeps it running; if the post-start probe shows
+  the default QUIC (UDP) transport never connected, the
+  restart flips to `--http2` (MASQUE over TCP+TLS).
+- **Account**: a free WARP account is registered **at
+  runtime**, on first use, into `/data/warp/config.json`
+  (`WARP_DIR` overrides the directory) — the data folder, so
+  it survives redeploys. No account is baked into the image
+  or committed to the repo.
+- **Readiness gate / fallback-to-direct**: a launch only gets
+  `proxy = socks5://127.0.0.1:11080` after a probe **through
+  the tunnel** (`GET https://www.cloudflare.com/cdn-cgi/trace`,
+  results cached ~30 s) reports `warp=on`/`plus`. Probe
+  failed → the launch goes **direct** — Chrome is never sent
+  into a dead proxy. The decision is resolved fresh on every
+  launch (headless and the headed login handover alike) and
+  logged (`[warp] connected loc=XX …` / `[warp] probe failed —
+  launch direct …`).
+- **Precedence**: WARP enabled → WARP-or-direct (a static
+  `PROXY_SERVER` is NOT a fallback then). WARP disabled →
+  `PROXY_SERVER` (if set) applies to every launch, else
+  direct.
+- **Observability**: `browser_status` carries
+  `warp: {enabled, connected, egress_loc, proxy_applied}` —
+  the last known probe state (building the report never
+  probes). No new tool; the count stays 37.
+
 ### Models, limits, batch, agents
 
 `gemini_get_models(account)` returns the model picker's visible
@@ -609,6 +651,9 @@ from its Task-mode agents:
 | `HEADLESS` | no | `1` | `0` = headed mode for the login handover (with noVNC, below). |
 | `BROWSER_CHANNEL` | no | `chrome` | Browser binary: real Google Chrome (installed in the image) — Google sign-in blocks Playwright's bundled Chromium. `chromium` = bundled Chromium fallback. One profile must never mix the two. |
 | `NOVNC_DIR` | no | `/opt/novnc` | noVNC static client files (baked into the image at build time). |
+| `WARP_ENABLED` | no | (off) | `1`/`true` routes the browsers' egress through Cloudflare WARP (see "WARP egress"): a supervised `usque` subprocess serves SOCKS5 on `127.0.0.1:11080`, used only while a probe through the tunnel reports WARP egress — otherwise launches go direct. |
+| `WARP_DIR` | no | `/data/warp` | Where the runtime-registered WARP account (`config.json`) lives. **Must be inside the data folder** to survive redeploys. No account is baked into the image. |
+| `PROXY_SERVER` | no | — | Static proxy (e.g. `socks5://host:port`) applied to every browser launch when WARP is **not** enabled. Ignored while `WARP_ENABLED` is set. |
 
 ## Deploy on Altare (console)
 
