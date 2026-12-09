@@ -175,14 +175,20 @@ class TogglePage:
     a composer whose prompt text follows the mode."""
 
     def __init__(self, selected="Chat", click_applies=True,
-                 pills_present=True, placeholder_follows=True):
+                 pills_present=True, placeholder_follows=True,
+                 panel_found=False, placeholder_override=None):
         self.url = CHAT_URL
         self.selected = selected
         self.click_applies = click_applies
         self.pills_present = pills_present
-        self.placeholder = (TASK_PLACEHOLDER if selected == "Task"
-                            else CHAT_PLACEHOLDER)
+        if placeholder_override is not None:
+            self.placeholder = placeholder_override
+        else:
+            self.placeholder = (TASK_PLACEHOLDER
+                                if selected == "Task"
+                                else CHAT_PLACEHOLDER)
         self._placeholder_follows = placeholder_follows
+        self.panel_found = panel_found
         self.pill_clicks = 0
         self.composer_explodes = False
         self.composer_touched = False
@@ -204,6 +210,14 @@ class TogglePage:
         if js is gemini_driver._DIALOGS_JS:
             return {"has_password_input": False,
                     "has_otp_input": False, "containers": []}
+        if js is gemini_driver._AGENTS_JS:
+            return {"panel_found": self.panel_found,
+                    "panel": ({"tag": "div", "class": "agent-panel",
+                               "aria_label": None}
+                              if self.panel_found else None),
+                    "entries": [],
+                    "ready_state": "complete",
+                    "app_mounted": True}
         raise AssertionError(f"unexpected evaluate: {js!r}")
 
     def locator(self, selector):
@@ -221,10 +235,15 @@ class TogglePage:
         return "stub"
 
 
+_DRIVER_SEQ = [0]
+
+
 def make_driver(page):
+    _DRIVER_SEQ[0] += 1
     log = ApprovalsLog(os.path.join(_TMP, "approvals.json"))
-    driver = GeminiDriver(profile_dir=os.path.join(_TMP, "drv"),
-                          approvals_log=log)
+    driver = GeminiDriver(
+        profile_dir=os.path.join(_TMP, f"drv{_DRIVER_SEQ[0]}"),
+        approvals_log=log)
     driver.account_label = "default"
 
     async def fake_page_for(chat_id):
@@ -321,6 +340,84 @@ async def ensure_checks():
     print("ok: ensure_task_mode")
 
 
+async def existing_chat_checks():
+    # Field report 2026-12-09: an EXISTING chat has no Chat/Task
+    # toggle, so the pill path can never verify it — yet a Task
+    # chat must still send. The fallback evidence: composer
+    # marker, structural agent panel, durable Task history.
+
+    # No pills, composer positively in task form (marker):
+    # verifies via the composer alone, no click possible.
+    page = TogglePage(selected="Task", pills_present=False)
+    driver = make_driver(page)
+    out = await driver.ensure_task_mode(page)
+    check("existing task chat verifies", out["verified"], True)
+    check("existing task chat via", out["verification_via"],
+          "composer_marker")
+    check("existing task chat: no pill click", page.pill_clicks, 0)
+
+    # No pills, composer prompt in an unlisted locale (no marker,
+    # no differential possible), but the agent panel renders:
+    # verifies via the panel.
+    page = TogglePage(selected="Chat", pills_present=False,
+                      placeholder_override="タスクを入力",
+                      panel_found=True)
+    driver = make_driver(page)
+    out = await driver.ensure_task_mode(page)
+    check("panel chat verifies", out["verified"], True)
+    check("panel chat via", out["verification_via"], "agent_panel")
+
+    # Same page WITHOUT the panel: nothing positive — unverified.
+    page = TogglePage(selected="Chat", pills_present=False,
+                      placeholder_override="タスクを入力")
+    driver = make_driver(page)
+    out = await driver.ensure_task_mode(page)
+    check("unknown composer + no panel does not verify",
+          out["verified"], False)
+    check("unknown composer: via is None",
+          out["verification_via"], None)
+
+    # A plain chat (chat-form composer, no panel, no history)
+    # still does NOT verify — the fail-closed contract holds.
+    page = TogglePage(selected="Chat", pills_present=False)
+    driver = make_driver(page)
+    out = await driver.ensure_task_mode(page)
+    check("plain existing chat does not verify",
+          out["verified"], False)
+
+    # History: a chat this driver verified before verifies again
+    # from the durable record — even with a chat-form composer
+    # (the conflict is reported, not hidden).
+    page = TogglePage(selected="Chat", pills_present=False)
+    driver = make_driver(page)
+    driver._remember_task_chat("abc123def456")
+    out = await driver.ensure_task_mode(page)
+    check("history chat verifies", out["verified"], True)
+    check("history chat via", out["verification_via"], "history")
+    check("history chat: conflict flagged",
+          out["how"]["composer_conflict"], True)
+
+    # A verified ensure RECORDS the chat, so a later driver over
+    # the same profile verifies it from history.
+    page = TogglePage(selected="Task", pills_present=False)
+    driver = make_driver(page)
+    out = await driver.ensure_task_mode(page)
+    check("first pass verifies", out["verified"], True)
+    page2 = TogglePage(selected="Chat", pills_present=False)
+    driver2 = GeminiDriver(
+        profile_dir=driver.profile_dir,
+        approvals_log=ApprovalsLog(
+            os.path.join(_TMP, "approvals.json")))
+    driver2.account_label = "default"
+    out2 = await driver2.ensure_task_mode(page2)
+    check("recorded history verifies later", out2["verified"],
+          True)
+    check("recorded history via", out2["verification_via"],
+          "history")
+
+    print("ok: existing-chat task-mode verification")
+
+
 async def no_send_op_checks():
     # The switch-without-send op: verifies, and the composer /
     # keyboard are never touched (exploding composer proves it).
@@ -395,6 +492,7 @@ def main():
     input_state_checks()
     taxonomy_checks()
     asyncio.run(ensure_checks())
+    asyncio.run(existing_chat_checks())
     asyncio.run(no_send_op_checks())
     asyncio.run(send_gate_checks())
     print("all task-mode checks passed")

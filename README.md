@@ -646,7 +646,15 @@ from its Task-mode agents:
   Task mode is active — pill verifiably selected AND the composer
   positively in its task form (its prompt text carries the task
   marker, or visibly changed when Task was selected; the page
-  heading is never evidence). `gemini_send_prompt` /
+  heading is never evidence). An existing chat has no Chat/Task
+  toggle, so for those the same routine verifies from the
+  evidence an existing Task chat carries: this server has
+  verified the chat as a Task chat before (a durable per-profile
+  history), the composer is positively in its task form, or the
+  page renders the structural Task agent panel — the result
+  names the signal that verified (`verification_via`). A plain
+  chat (chat-form composer, no panel, no history) still does not
+  verify. `gemini_send_prompt` /
   `gemini_batch_send` with `task_mode: true` run the same
   switch+verify before typing anything and abort WITHOUT sending
   when verification fails, with `error_kind:

@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import json
 import os
 import re
 import shutil
@@ -1760,14 +1761,16 @@ class ModelUnverified(RuntimeError):
 
 class TaskModeUnverified(RuntimeError):
     """Raised by send_prompt(task_mode=True) when Task mode could
-    not be VERIFIED as active before sending — the Chat/Task pill
-    does not verifiably show Task selected, or the composer is not
-    positively in its task form (see ensure_task_mode). Nothing is
-    sent: posting into a Chat-Mode chat when Task mode was asked
-    for is the failure this class exists to prevent. The
-    verification facts ride along on .verification so the caller
-    can report exactly what the page showed. Classified as
-    error_kind "task_mode_unverified" (supervision taxonomy)."""
+    not be VERIFIED as active before sending by ANY of the
+    verification paths (toggle pill + composer, or — for existing
+    chats, which have no toggle — Task history, the task-form
+    composer marker, or the structural agent panel; see
+    ensure_task_mode). Nothing is sent: posting into a Chat-Mode
+    chat when Task mode was asked for is the failure this class
+    exists to prevent. The verification facts ride along on
+    .verification so the caller can report exactly what the page
+    showed. Classified as error_kind "task_mode_unverified"
+    (supervision taxonomy)."""
 
     def __init__(self, message: str, verification: dict) -> None:
         super().__init__(message)
@@ -4271,6 +4274,44 @@ class GeminiDriver:
             return True
         return None
 
+    # -- Task-mode history (existing chats) ---------------------
+    # Chats verified as Task chats are remembered per profile
+    # (task_chats.json in the profile dir, which persists across
+    # redeploys). An EXISTING chat has no Chat/Task toggle, so
+    # this history is one of the signals ensure_task_mode can
+    # verify it by (see there).
+
+    def _task_history_path(self) -> str:
+        return os.path.join(self.profile_dir, "task_chats.json")
+
+    def _load_task_history(self) -> set[str]:
+        try:
+            with open(self._task_history_path(),
+                      encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, list):
+                return {x for x in data if isinstance(x, str)}
+        except Exception:  # noqa: BLE001 - no history is a result
+            pass
+        return set()
+
+    def _remember_task_chat(self, chat_id: str | None) -> None:
+        if not chat_id:
+            return
+        try:
+            known = self._load_task_history()
+            if chat_id in known:
+                return
+            known.add(chat_id)
+            path = self._task_history_path()
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(sorted(known), fh)
+            os.replace(tmp, path)
+        except Exception:  # noqa: BLE001 - history is best-effort
+            pass
+
     async def ensure_task_mode(self, page: Page) -> dict:
         """Switch to Task mode if needed and VERIFY it is active.
 
@@ -4278,12 +4319,25 @@ class GeminiDriver:
         send_prompt(task_mode=True): reads the composer, runs
         set_task_mode (pill signatures, click only when Task is not
         already selected, re-read after clicking), then re-reads
-        the composer. Verified ONLY when the pill verifiably shows
-        Task selected AND the composer is positively in its task
-        form (_task_input_state is True). Never types or sends
-        anything. The result carries how each half was verified
-        plus the raw evidence, so an unverified outcome says
-        exactly what the page showed.
+        the composer. The primary verification is the toggle path:
+        the pill verifiably shows Task selected AND the composer is
+        positively in its task form (_task_input_state is True).
+
+        An EXISTING chat has no Chat/Task toggle at all, so the
+        pill half can never pass there (field report 2026-12-09:
+        sends to existing Task chats were refused although Gemini
+        itself was in Task mode). When the toggle path does not
+        verify, fall back to the evidence an existing Task chat
+        does carry, strongest first: this driver has verified
+        this chat as a Task chat before (durable per-profile
+        history, _remember_task_chat), the composer is positively
+        in its task form on its own (known Task marker), or the
+        page renders the structural Task agent panel. A plain
+        chat — chat-form composer, no panel, no history — still
+        does NOT verify: the fail-closed contract is unchanged.
+        The result says which signal verified (verification_via)
+        and carries the raw evidence either way. Never types or
+        sends anything.
         """
         facts_before = await self._composer_facts(page)
         switch = await self.set_task_mode(page, True)
@@ -4298,20 +4352,48 @@ class GeminiDriver:
         pill_ok = (switch.get("verified") is True
                    and switch.get("task_mode") is True)
         verified = bool(pill_ok and input_state is True)
+        via = "pill+composer" if verified else None
+        chat_id = self._chat_id_from_url(page.url)
+        history_hit = False
+        panel_info = None
+        if not verified:
+            history_hit = bool(chat_id) and \
+                chat_id in self._load_task_history()
+            if history_hit:
+                verified, via = True, "history"
+            elif input_state is True:
+                verified, via = True, "composer_marker"
+            else:
+                capture = await self._scrape_agents_detailed(
+                    page, chat_id)
+                panel_info = {
+                    "panel_found": capture.get("panel_found"),
+                    "capture_reason": capture.get("capture_reason")}
+                if capture.get("panel_found"):
+                    verified, via = True, "agent_panel"
+        if verified:
+            self._remember_task_chat(chat_id)
         result: dict = {
             "mode": ("task" if verified else
                      "chat" if selected == "Chat" else "unknown"),
             "task_mode": True if verified else None,
             "verified": verified,
+            "verification_via": via,
             "how": {
                 "pill_selected": selected,
                 "pill_verified": pill_ok,
                 "task_input": input_state,
                 "task_input_placeholder":
                     (facts_after or {}).get("placeholder"),
+                "verification_via": via,
+                "history_hit": history_hit,
+                "panel_found": (panel_info or {}).get("panel_found"),
+                "composer_conflict": bool(
+                    verified and input_state is False),
             },
             "switch": switch,
             "composer": {"before": facts_before, "after": facts_after},
+            "panel": panel_info,
             "evidence": evidence,
         }
         if not verified:
@@ -4326,6 +4408,9 @@ class GeminiDriver:
                     "form (task_input="
                     f"{input_state!r}, placeholder="
                     f"{(facts_after or {}).get('placeholder')!r})")
+            reasons.append(
+                "no Task history for this chat, and "
+                f"panel={panel_info!r}")
             result["warning"] = ("Task mode not verified: "
                                  + "; ".join(reasons) + ".")
         return result
@@ -4658,17 +4743,19 @@ class GeminiDriver:
                 # Fail-closed (the strict_model contract, for the
                 # Chat/Task toggle): a task_mode=True send proceeds
                 # ONLY when Task mode is POSITIVELY verified —
-                # Task pill selected AND the composer in its task
-                # form — switching first when the chat sits in Chat
-                # mode. Anything less aborts with
-                # TaskModeUnverified; nothing is typed or posted
-                # into a Chat-Mode (or unverifiable) chat.
+                # by the toggle+composer check, or, for an existing
+                # chat (which has no toggle), by Task history, the
+                # task-form composer marker, or the structural
+                # agent panel (see ensure_task_mode). Anything less
+                # aborts with TaskModeUnverified; nothing is typed
+                # or posted into a Chat-Mode (or unverifiable) chat.
                 mode_check = await self.ensure_task_mode(page)
                 if not mode_check["verified"]:
                     raise TaskModeUnverified(
                         "task_mode: Task mode could not be "
-                        "verified as active (Task pill selection "
-                        "+ task-style composer input); nothing "
+                        "verified as active (no verification path "
+                        "passed: toggle+composer, Task history, "
+                        "composer marker, agent panel); nothing "
                         "was sent", mode_check)
                 notes["task_mode"] = mode_check
             if model and strict_model:
