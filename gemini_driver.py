@@ -337,12 +337,18 @@ _GENERIC_WORDS_EN = frozenset({
     "proceed", "continue", "action", "operation", "step",
 })
 # Payment/purchase wording — never auto-approved (spec list:
-# 購入, 支払い, Pay, Buy, ¥, $, checkout). The symbol/Japanese
-# markers are plain substrings; the English words are matched on
-# word boundaries so unrelated words containing them as letters
-# don't trip the block.
-PAYMENT_TEXT_MARKERS = ("購入", "支払い", "お支払い", "¥", "$")
+# 購入, 支払い, Pay, Buy, ¥, $, checkout). The Japanese markers
+# are plain substrings; the English words are matched on word
+# boundaries so unrelated words containing them as letters
+# don't trip the block. The currency symbols count only as an
+# AMOUNT (symbol + digits): a bare "$" is code, not commerce —
+# GraphQL variables ($threadId, $body), shell expansions
+# ($HOME) and the like carry one without any purchase being
+# involved (field report 2026-12-09: every gh api graphql
+# command approval was hard-blocked as "payment").
+PAYMENT_TEXT_MARKERS = ("購入", "支払い", "お支払い")
 PAYMENT_WORD_RE = re.compile(r"\b(pay|buy|checkout|payment|purchase)\b")
+PAYMENT_AMOUNT_RE = re.compile(r"[$¥]\s*\d")
 # Google-account third-party consent wording — full-page scope
 # grants are the user's decision, never the driver's.
 CONSENT_MARKERS = (
@@ -5060,7 +5066,8 @@ class GeminiDriver:
         lowered = (text or "").lower()
         if any(marker in text
                for marker in PAYMENT_TEXT_MARKERS) \
-                or PAYMENT_WORD_RE.search(lowered):
+                or PAYMENT_WORD_RE.search(lowered) \
+                or PAYMENT_AMOUNT_RE.search(text or ""):
             return "payment"
         if any(marker in lowered or marker in text
                for marker in CONSENT_MARKERS):

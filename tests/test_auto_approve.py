@@ -208,6 +208,39 @@ def disabled_checks():
           got["decision"], "approve")
 
 
+def payment_amount_checks():
+    # Field report 2026-12-09 (late evening): four live command
+    # approvals for `gh api graphql` PR-review work sat pending
+    # for 30-45 min, hard-blocked as "payment" — because a bare
+    # "$" was a payment substring marker and GraphQL variables
+    # ($threadId, $body, $id) are full of them. A currency
+    # symbol is payment wording only as an amount ($5, ¥500).
+    classify = GeminiDriver._classify_dialog
+    reason = GeminiDriver._hard_exclusion_reason
+
+    check("bare $ in GraphQL vars is not payment",
+          reason("mutation($threadId: ID!, $body: String!)"), None)
+    check("bare $ in shell expansion is not payment",
+          reason("echo $HOME && ls $tmp"), None)
+    check("$ amount is payment", reason("pay $5"), "payment")
+    check("yen amount is payment", reason("合計 ¥500 です"),
+          "payment")
+    check("dollar without digits is not payment",
+          reason("the $ sign itself"), None)
+
+    got = classify(facts([(
+        "コマンド実行を許可しますか？ レビュースレッドに返信し"
+        "Resolveを実行した gh api graphql -f query="
+        "'mutation($threadId: ID!, $body: String!)'",
+        ["許可する", "許可しない"])]))
+    check("GraphQL review command approves",
+          got["decision"], "approve")
+
+    got = classify(facts([PAYMENT_CARD]))
+    check("$5 purchase still blocks", got["decision"], "blocked")
+    check("$5 purchase reason", got["reason"], "payment")
+
+
 def whitelist_checks():
     classify = GeminiDriver._classify_dialog
     match = GeminiDriver._match_actions
@@ -616,6 +649,7 @@ def smoke_checks():
 def main():
     classifier_checks()
     disabled_checks()
+    payment_amount_checks()
     whitelist_checks()
     send_checks()
     parse_checks()
