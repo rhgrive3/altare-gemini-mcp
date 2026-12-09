@@ -113,7 +113,26 @@ RUN apt-get update \
         apt-get install -y --no-install-recommends google-chrome-stable \
     && rm -rf /var/lib/apt/lists/*
 
-COPY server.py gemini_driver.py jobs_ledger.py approvals_log.py pending_approvals.py disk_tools.py watcher.py core_guard.py supervision.py session_activity.py ./
+# Optional WARP egress client: usque (unofficial Cloudflare WARP
+# client speaking MASQUE; warp.py supervises it when
+# WARP_ENABLED=1 so Chrome's egress can leave via WARP instead of
+# the node's region-walled direct IP). Version AND sha256 are
+# pinned — the build fails if the download does not match the
+# pin (sha256 from the release's checksums.txt for
+# usque_4.2.1_linux_amd64.zip). ~13 MB installed. The binary is
+# inert without an account; the free WARP account is registered
+# at RUNTIME into /data/warp (see warp.py) — never baked into
+# this image, never committed to the repo.
+ARG USQUE_VERSION=4.2.1
+ARG USQUE_SHA256=4117e20695078af9c11edecd1a826c009bbc7ea0b7f64458612b4198910bc313
+RUN wget -q -O /tmp/usque.zip \
+        "https://github.com/Diniboy1123/usque/releases/download/v${USQUE_VERSION}/usque_${USQUE_VERSION}_linux_amd64.zip" \
+    && echo "${USQUE_SHA256}  /tmp/usque.zip" | sha256sum -c - \
+    && python3 -c "import zipfile; zipfile.ZipFile('/tmp/usque.zip').extractall('/tmp/usque')" \
+    && install -m 0755 /tmp/usque/usque /usr/local/bin/usque \
+    && rm -rf /tmp/usque /tmp/usque.zip
+
+COPY server.py gemini_driver.py jobs_ledger.py approvals_log.py pending_approvals.py disk_tools.py watcher.py core_guard.py supervision.py session_activity.py warp.py ./
 COPY novnc/ /opt/novnc/
 
 # Chromium in a 4 GiB container: keep the browser's footprint small.

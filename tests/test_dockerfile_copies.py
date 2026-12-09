@@ -58,3 +58,25 @@ def test_slim_base_image():
     assert "libstdc++6" in dockerfile, (
         "libstdc++6 missing — the Playwright driver's bundled Node "
         "needs the C++ runtime and python:slim does not ship it")
+
+
+def test_usque_binary_pinned():
+    """Guard: the optional WARP client (usque) is installed from
+    a pinned release with a pinned sha256. warp.py supervises
+    /usr/local/bin/usque when WARP_ENABLED=1; an unpinned (or
+    missing) download would either break that silently at
+    runtime or, worse, fetch different code than the one
+    reviewed."""
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    assert "/usr/local/bin/usque" in dockerfile, (
+        "usque is not installed to /usr/local/bin — warp.py "
+        "expects it there")
+    assert "Diniboy1123/usque/releases/download" in dockerfile, (
+        "usque is not downloaded from the pinned GitHub release")
+    assert ("4117e20695078af9c11edecd1a826c009bbc7ea0b7f64458612b4"
+            "198910bc313") in dockerfile, (
+        "the pinned usque sha256 (v4.2.1 linux_amd64 zip) is "
+        "missing from the Dockerfile")
+    assert "sha256sum -c" in dockerfile, (
+        "the usque download is not checksum-verified at build "
+        "time")
