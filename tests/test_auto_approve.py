@@ -158,6 +158,56 @@ def classifier_checks():
     check("許可しない never matches", got["decision"], "none")
 
 
+def disabled_checks():
+    # Field report 2026-12-09: Gemini leaves a RESOLVED approval
+    # card in the DOM with both buttons disabled (greyed out,
+    # scrolled above the live region). The scan must not surface
+    # it as pending, must not click it, and must not let it block
+    # or shadow a live dialog behind it.
+    classify = GeminiDriver._classify_dialog
+
+    def dfacts(text, buttons):
+        return {"url": APP_URL, "has_password_input": False,
+                "has_otp_input": False,
+                "containers": [{"text": text, "buttons": [
+                    {"text": t, "disabled": d} for t, d in buttons]}]}
+
+    card_text = APPROVE_CARD[0]
+    got = classify(dfacts(
+        card_text, [("許可する", True), ("許可しない", True)]))
+    check("resolved card (all disabled) -> none",
+          got["decision"], "none")
+
+    got = classify(dfacts(
+        card_text, [("許可する", True), ("許可しない", False)]))
+    check("approve button disabled -> none", got["decision"], "none")
+
+    got = classify(dfacts(
+        card_text, [("許可する", False), ("許可しない", True)]))
+    check("approve enabled, deny disabled -> approve",
+          got["decision"], "approve")
+    check("approve enabled: button", got["button_text"], "許可する")
+    check("approve enabled: indices",
+          (got["container_index"], got["button_index"]), (0, 0))
+
+    resolved = dfacts(
+        card_text, [("許可する", True), ("許可しない", True)])
+    live = facts([APPROVE_CARD])
+    got = classify({**resolved, "containers":
+                    resolved["containers"] + live["containers"]})
+    check("resolved card does not shadow live card",
+          got["decision"], "approve")
+    check("live card index after resolved",
+          got["container_index"], 1)
+
+    resolved_pay = dfacts(
+        PAYMENT_CARD[0], [("支払う", True), ("キャンセル", True)])
+    got = classify({**resolved_pay, "containers":
+                    resolved_pay["containers"] + live["containers"]})
+    check("resolved payment card does not block",
+          got["decision"], "approve")
+
+
 def whitelist_checks():
     classify = GeminiDriver._classify_dialog
     match = GeminiDriver._match_actions
@@ -565,6 +615,7 @@ def smoke_checks():
 
 def main():
     classifier_checks()
+    disabled_checks()
     whitelist_checks()
     send_checks()
     parse_checks()

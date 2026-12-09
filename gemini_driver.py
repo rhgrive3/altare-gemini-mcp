@@ -1106,9 +1106,11 @@ _DIALOGS_JS = """() => {
       const text = ((btn.innerText ||
                      btn.getAttribute('aria-label') || '') + '')
         .trim();
+      const disabled = btn.disabled === true ||
+        btn.getAttribute('aria-disabled') === 'true';
       btn.setAttribute('data-gemini-approve-btn',
                        ci + ':' + buttons.length);
-      buttons.push({text: text.slice(0, 80)});
+      buttons.push({text: text.slice(0, 80), disabled});
     }
     facts.containers.push({
       text: ((el.innerText || '') + '').trim().slice(0, 2000),
@@ -5038,6 +5040,16 @@ class GeminiDriver:
         first_approve = None
         for ci, container in enumerate(facts.get("containers")
                                        or []):
+            raw_buttons = container.get("buttons") or []
+            if raw_buttons and all(
+                    isinstance(b, dict) and b.get("disabled")
+                    for b in raw_buttons):
+                # A card whose every button is disabled is a
+                # RESOLVED approval Gemini leaves in the DOM
+                # (greyed out, often scrolled above the live
+                # region): it is not pending, must never be
+                # clicked, and must not block the page either.
+                continue
             text = " ".join(
                 str(container.get("text") or "").split())
             lowered = text.lower()
@@ -5055,6 +5067,9 @@ class GeminiDriver:
                 continue
             for bi, button in enumerate(container.get("buttons")
                                         or []):
+                if isinstance(button, dict) \
+                        and button.get("disabled"):
+                    continue
                 btext = " ".join(
                     str(button.get("text") or "").split())
                 if btext and btext.casefold() in \
@@ -5335,6 +5350,9 @@ class GeminiDriver:
                         "dialog_text": text[:300]}
             for bi, button in enumerate(container.get("buttons")
                                         or []):
+                if isinstance(button, dict) \
+                        and button.get("disabled"):
+                    continue
                 btext = " ".join(
                     str(button.get("text") or "").split())
                 if not btext or btext.casefold() not in \
