@@ -38,6 +38,16 @@ Now:
     {pid, headless, tool_count} so two clients can verify they
     see the same server and the same browsers.
 
+Second incident (2026-12-09): the wall has TWO English copy
+families. The signed-out landing page says "Gemini isn't
+currently supported in your country. Stay tuned!" — the
+detector only knew the "available" phrasing, so health on the
+rhgrive account reported region_restricted false with the wall
+on screen. The detector now covers both verb families
+(literal phrases + a tight generalised negation shape) and
+the JP support-refusal variants, with the live landing text
+as a regression fixture below.
+
 Everything runs on fakes — no real browser:
 
 Run with a python that has fastmcp + playwright + httpx installed:
@@ -92,6 +102,17 @@ WALL_JP = ("現在のところ、お住まいの国では Gemini をご利用い
            "お知らせします。")
 WALL_EN = ("Gemini isn't available in your country yet.\n"
            "We're working to bring Gemini to more countries.")
+# The OTHER real EN wall copy, observed live 2026-12-09 on the
+# rhgrive account: the signed-out landing page says "supported",
+# not "available" — the detector missed it and gemini_health
+# reported region_restricted false while the wall was on screen.
+# This is the page's visible text, verbatim.
+WALL_EN_SUPPORTED = (
+    "Supercharge your creativity and productivity\n"
+    "Chat to start writing, planning, learning and more "
+    "with Google AI\n"
+    "Gemini isn't currently supported in your country. "
+    "Stay tuned!")
 HEALTHY = "新しいチャット\nプロンプトを入力してください"
 
 
@@ -192,6 +213,27 @@ def text_checks():
     check("EN wall", shows(WALL_EN), True)
     check("EN wall (is not)",
           shows("Gemini is not available in your country."), True)
+    # The "supported" copy family (live 2026-12-09 regression).
+    check("EN wall (supported, live landing text)",
+          shows(WALL_EN_SUPPORTED), True)
+    check("EN wall (isn't supported)",
+          shows("Gemini isn't supported in your country."), True)
+    check("EN wall (is not supported)",
+          shows("Gemini is not supported in your country."), True)
+    check("EN wall (is not currently supported)",
+          shows("Gemini is not currently supported in your country."),
+          True)
+    check("EN wall (never available, generalised shape)",
+          shows("Gemini is never available in your country."), True)
+    check("EN wall (curly apostrophe)",
+          shows("Gemini isn’t currently supported in your country."),
+          True)
+    check("JP wall (support refusal)",
+          shows("お住まいの国では Gemini はサポートされていません。"),
+          True)
+    check("JP wall (naremasen refusal)",
+          shows("お住まいの国では Gemini をご利用になれません。"),
+          True)
     check("empty text", shows(""), False)
     check("healthy Gemini text", shows(HEALTHY), False)
     check("country chat, no wall phrasing",
@@ -203,8 +245,21 @@ def text_checks():
     check("country phrase without Gemini",
           shows("This service isn't available in your country."),
           False)
+    check("supported phrase without Gemini",
+          shows("This service isn't supported in your country."),
+          False)
     check("Gemini unavailability without country",
           shows("This Gemini feature is not available yet."), False)
+    check("support discussion, no wall",
+          shows("Gemini said voice calls are supported in many "
+                "countries, and support in your country is coming "
+                "soon."), False)
+    check("negation far from the verb, no wall",
+          shows("Gemini is not the only AI available in your "
+                "country."), False)
+    check("supported in MY country, no wall",
+          shows("I asked Gemini if voice mode is supported in my "
+                "country yet."), False)
 
     classify = GeminiDriver._classify_health
     base = {"browser_up": True, "page_alive": True,
@@ -300,6 +355,19 @@ async def classification_checks(tmp):
     check("health wall fact", result["region_restricted"], True)
     check("health error_kind",
           error_kind_for_health(result["health"]), "region_restricted")
+
+    # The live 2026-12-09 landing variant ("supported" copy on a
+    # signed-out page): health must classify it as the wall too.
+    wall_supported = FakePage(url="https://gemini.google.com/",
+                              text=WALL_EN_SUPPORTED)
+    drv = make_driver(tmp, "health-supported", pages=[wall_supported])
+    result = await drv.health()
+    check("health class (supported wall)", result["health"],
+          "region_restricted")
+    check("health logged_in null (supported wall)",
+          result["logged_in"], None)
+    check("health wall fact (supported wall)",
+          result["region_restricted"], True)
 
     # Login detection: even a detector that would swear the page
     # is logged OUT must not get a say on a wall page.

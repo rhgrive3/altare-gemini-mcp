@@ -159,19 +159,47 @@ USAGE_LIMIT_MARKERS = (
 # way), not a usage limit, and not a dialog — yet fallback reads
 # that land on it report "unknown" forever. Detection is
 # deliberately conservative (fixture-calibrated to the real wall
-# copy): the JP wall sentence's own phrases — 「お住まいの国では」
-# AND 「ご利用いただけません」 — plus a "Gemini" mention must all
-# appear together, and the EN country-availability phrases
-# likewise require a "Gemini" mention on the same page — a chat
+# copy): the JP wall sentence's country phrase — 「お住まいの国
+# では」 — plus one of its refusal phrases, plus a "Gemini"
+# mention must all appear together, and the EN country phrasing
+# likewise requires a "Gemini" mention on the same page — a chat
 # merely DISCUSSING countries or availability matches neither.
-REGION_WALL_JP_PHRASES = ("お住まいの国では", "ご利用いただけません")
+#
+# The EN copy comes in two verb families. The in-app wall says
+# "available" ("Gemini is not available in your country"); the
+# signed-out landing page says "supported" — observed live
+# 2026-12-09 on the rhgrive account: "Gemini isn't currently
+# supported in your country. Stay tuned!" under the "Supercharge
+# your creativity and productivity" landing headline, while
+# gemini_health still reported region_restricted false because
+# only the "available" family was matched. The literal phrase
+# list covers both families, and _REGION_WALL_EN_RE generalises
+# the shape — negation + optional "currently" + supported/
+# available + "in your country" — with both gaps kept tight so
+# prose like "Gemini is not the only AI available in your
+# country" (negation far from the verb) matches neither.
+REGION_WALL_JP_COUNTRY = "お住まいの国では"
+REGION_WALL_JP_REFUSALS = (
+    "ご利用いただけません",
+    "ご利用になれません",
+    "サポートされていません",
+)
 REGION_WALL_EN_PHRASES = (
     "isn't available in your country",
     "is not available in your country",
     "not available in your country",
     "isn't currently available in your country",
     "is not currently available in your country",
+    "isn't supported in your country",
+    "is not supported in your country",
+    "not supported in your country",
+    "isn't currently supported in your country",
+    "is not currently supported in your country",
 )
+_REGION_WALL_EN_RE = re.compile(
+    r"\b(?:isn't|is not|not|never)\s+"
+    r"(?:currently\s+)?"
+    r"(?:supported|available)\s+in your country\b")
 # ---------------------------------------------------------------------------
 # Auto-approval of Gemini in-app approval prompts (AUTO_APPROVE).
 #
@@ -2463,21 +2491,28 @@ class GeminiDriver:
     def _text_shows_region_wall(text: str) -> bool:
         """True when page text IS Gemini's region-restriction
         wall. Conservative by design (see REGION_WALL_* notes):
-        the JP wall sentence's phrases (「お住まいの国では」 +
-        「ご利用いただけません」) require a \"Gemini\" mention on
-        the same page, and so do the EN country-availability
-        phrases — a conversation merely discussing countries
-        matches neither. Pure — fixture-tested."""
+        the JP wall's country phrase (「お住まいの国では」) plus
+        any one of its refusal phrases require a \"Gemini\"
+        mention on the same page, and so do the EN forms — the
+        literal country phrases (both the \"available\" and
+        the \"supported\" copy families) and the generalised
+        negation shape in _REGION_WALL_EN_RE — so a
+        conversation merely discussing countries matches
+        neither. Pure — fixture-tested."""
         if not text:
             return False
-        if "Gemini" in text and all(
-                phrase in text for phrase in REGION_WALL_JP_PHRASES):
+        if "Gemini" in text and REGION_WALL_JP_COUNTRY in text \
+                and any(phrase in text
+                        for phrase in REGION_WALL_JP_REFUSALS):
             return True
-        lowered = text.lower()
+        # Curly apostrophes (isn’t) count as ASCII ones.
+        lowered = text.lower().replace("’", "'").replace("‘", "'")
         if "gemini" not in lowered:
             return False
-        return any(phrase in lowered
-                   for phrase in REGION_WALL_EN_PHRASES)
+        if any(phrase in lowered
+               for phrase in REGION_WALL_EN_PHRASES):
+            return True
+        return _REGION_WALL_EN_RE.search(lowered) is not None
 
     @staticmethod
     def _classify_health(facts: dict) -> str:
