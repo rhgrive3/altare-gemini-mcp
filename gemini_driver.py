@@ -26,6 +26,7 @@ complete login through the headed/noVNC handover (see README).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import os
 import re
@@ -359,20 +360,203 @@ DESTRUCTIVE_MARKERS = (
 # within one scan pass, but only this far — a page that keeps
 # minting dialogs is surfaced, not clicked forever.
 MAX_AUTO_CLICKS_PER_PASS = 3
-# Task-mode agent/step monitoring (get_agents). The Task UI shows
-# its internal work as step entries, but their exact DOM has NOT
-# been calibrated against a live running Task chat yet, so the
-# scraper is deliberately pattern-based and conservative:
-# candidates come from these container selectors plus a
-# status-keyword text pass (_AGENTS_JS), every candidate's raw
-# text is returned with the result, and nothing is inferred beyond
-# what the UI text says. Adjust THESE patterns when live output
-# shows the real markup.
-AGENT_CONTAINER_SELECTORS = (
-    '[class*="task-step"], [class*="agent-step"], '
-    '[class*="step-item"], [class*="progress-step"], '
-    '[data-test-id*="task-step"], [data-test-id*="agent"]'
+# ---------------------------------------------------------------------------
+# Structural extraction config (Task-mode agents + replies)
+#
+# Extraction is STRUCTURAL, never keyword-based (live field reports,
+# 2026-12-09): the previous scraper ran a status-keyword text pass
+# over `body *`, so a reply merely SAYING 「テスト失敗1件」 was
+# classified as a sub-agent error, and a finished chat whose work
+# report contained 「実行中」 read as still generating. The rules
+# below are the fix, and EVERY selector/marker list lives in this
+# one block so calibrating against the live Task UI is a one-place
+# edit:
+#
+#   * Agents are read ONLY from inside a positively identified
+#     agent PANEL (AGENT_PANEL_SELECTORS). No panel -> no agents,
+#     with an explicit panel_not_found capture reason. The
+#     conversation transcript is never scanned for agents.
+#   * An agent's status comes from the step's OWN status element:
+#     a data-status/data-state attribute, a status icon, a spinner,
+#     or the status element's short label — in that order. The
+#     step's body text NEVER decides its status.
+#   * Replies come from response containers (REPLY_*_SELECTORS),
+#     with a second pass inside the task/agent region for Task
+#     chats whose responses nest there instead of rendering as
+#     top-level <model-response> elements (live case: work content
+#     readable, reply bodies extracted as 0).
+#
+# The exact live Task markup is still only partially calibrated;
+# the markers below are the stable kinds (component tags, roles,
+# aria-labels, data attributes) rather than prose. When live output
+# (gemini_get_agents raw_texts / browser_probe) shows the real
+# markup, adjust THESE lists.
+# ---------------------------------------------------------------------------
+
+# The Task-mode agent panel container itself: component tags,
+# data attributes, complementary landmark + agent aria-labels,
+# panel class names — in preference order.
+AGENT_PANEL_SELECTORS = (
+    "task-agent-panel",
+    "agent-panel",
+    "task-panel",
+    '[data-test-id="agent-panel"]',
+    '[data-test-id*="agent-panel"]',
+    '[data-test-id*="task-panel"]',
+    '[data-component="agent-panel"]',
+    "[data-agent-panel]",
+    '[role="complementary"][aria-label*="agent"]',
+    '[role="complementary"][aria-label*="エージェント"]',
+    '[aria-label="Agent activity"]',
+    '[aria-label*="エージェント"]',
+    '[class*="agent-panel"]',
+    '[class*="agents-panel"]',
+    '[class*="task-panel"]',
 )
+
+# Step entries INSIDE the panel (searched within the panel only).
+AGENT_STEP_SELECTORS = (
+    '[data-test-id*="task-step"]',
+    '[data-test-id*="agent-step"]',
+    '[data-test-id*="agent"]',
+    "[data-step]",
+    "[data-agent-step]",
+    '[class*="task-step"]',
+    '[class*="agent-step"]',
+    '[class*="step-item"]',
+    '[class*="progress-step"]',
+    '[role="listitem"]',
+    "li",
+)
+
+# A step's own status element (searched within the step only).
+AGENT_STATUS_SELECTORS = (
+    "[data-status]",
+    "[data-state]",
+    "[data-step-status]",
+    '[role="status"]',
+    '[class*="step-status"]',
+    '[class*="status-label"]',
+    '[class*="status"]',
+)
+
+# Attributes that carry a step's status, in preference order —
+# on the step itself first, then on its status element.
+AGENT_STATUS_ATTRS = ("data-status", "data-state", "data-step-status")
+
+# data-status / data-state values -> the status vocabulary
+# (_agent_status_from_text's). Unlisted values fall through to
+# the next status source; they are never guessed.
+AGENT_STATUS_ATTR_MAP = {
+    "running": "running", "in_progress": "running",
+    "in-progress": "running", "inprogress": "running",
+    "active": "running", "working": "running",
+    "executing": "running", "started": "running",
+    "done": "done", "completed": "done", "complete": "done",
+    "finished": "done", "success": "done", "succeeded": "done",
+    "error": "error", "failed": "error", "failure": "error",
+    "errored": "error",
+    "stopped": "stopped", "cancelled": "stopped",
+    "canceled": "stopped", "aborted": "stopped",
+}
+
+# Material-icon names that ARE a step's status display (the icon
+# element inside the status element / step). Icon ligature names
+# are UI chrome, not transcript prose.
+AGENT_STATUS_ICON_MAP = {
+    "progress_activity": "running", "autorenew": "running",
+    "sync": "running", "hourglass_top": "running",
+    "hourglass_bottom": "running",
+    "check_circle": "done", "check": "done", "done": "done",
+    "task_alt": "done",
+    "error": "error", "error_outline": "error",
+    "warning": "error", "report_problem": "error",
+    "cancel": "stopped", "stop_circle": "stopped",
+    "do_not_disturb_on": "stopped",
+}
+AGENT_STATUS_ICON_SELECTORS = (
+    "mat-icon",
+    "[data-mat-icon-name]",
+    "[data-icon-name]",
+    ".material-icons",
+    '[class*="status-icon"]',
+)
+
+# Progress indicators inside a step: their presence is a
+# first-class "still working" UI state.
+AGENT_SPINNER_SELECTORS = (
+    "mat-progress-spinner",
+    "mat-spinner",
+    '[role="progressbar"]',
+    '[class*="spinner"]',
+    '[class*="progress-spinner"]',
+)
+
+# App-root markers: any one present means the Gemini app has
+# mounted (vs. a page still loading, where extraction must say
+# page_loading instead of reporting empty results).
+APP_ROOT_SELECTORS = (
+    "chat-window",
+    "conversation-container",
+    '[data-test-id="chat-window"]',
+    "main",
+    '[role="main"]',
+)
+
+# Reply containers, document-wide (plain chats + standard Task
+# chats). response-container wraps a turn's model response; when
+# it has no recognised child it is itself the reply block.
+REPLY_CONTAINER_SELECTORS = (
+    "model-response",
+    ".model-response-text",
+    "message-content",
+    "response-container",
+)
+
+# Containers of the task/agent region, for the second reply pass:
+# Task chats whose responses nest under the task region instead of
+# rendering as top-level response containers.
+REPLY_TASK_REGION_SELECTORS = AGENT_PANEL_SELECTORS + (
+    '[data-test-id*="task-response"]',
+    '[data-test-id*="task-result"]',
+    '[class*="task-response"]',
+    '[class*="task-result"]',
+    '[class*="agent-response"]',
+)
+
+# Response blocks searched INSIDE a task region (second pass).
+REPLY_IN_TASK_SELECTORS = (
+    "model-response",
+    "message-content",
+    '[data-test-id*="response"]',
+    '[class*="response-text"]',
+    '[class*="result-text"]',
+    "structured-content-container",
+)
+
+# Capture reasons: WHY an agent/state capture produced what it
+# did. One vocabulary for get_state / get_agents results, so a
+# supervisor can tell "no panel on this page" from "the page
+# never loaded" from "the wall is up" — the failure modes used
+# to collapse into one generic unknown/empty.
+CAPTURE_OK = "ok"
+CAPTURE_BROWSER_DOWN = "browser_down"
+CAPTURE_PAGE_LOADING = "page_loading"
+CAPTURE_REGION_RESTRICTED = "region_restricted"
+CAPTURE_DRIVER_BUSY = "driver_busy"
+CAPTURE_PANEL_NOT_FOUND = "panel_not_found"
+CAPTURE_CHAT_UNVERIFIED = "chat_unverified"
+CAPTURE_REASONS = (
+    CAPTURE_OK, CAPTURE_BROWSER_DOWN, CAPTURE_PAGE_LOADING,
+    CAPTURE_REGION_RESTRICTED, CAPTURE_DRIVER_BUSY,
+    CAPTURE_PANEL_NOT_FOUND, CAPTURE_CHAT_UNVERIFIED,
+)
+
+# get_state settle retry: when the first capture says the page is
+# mid-load, wait this long and capture ONCE more before reporting
+# (the conversation DOM renders asynchronously after navigation —
+# the same race _extract_replies_patient waits out for replies).
+STATE_SETTLE_WAIT = 1.5
 # Task-mode toggle. CALIBRATED (logged-out DOM, 2026-12-08): the Gemini
 # landing page renders separate buttons whose exact visible text is
 # "Chat" and "Task" (the Chat/Task toggle), plus a mode picker button
@@ -753,26 +937,47 @@ _PROBE_JS = """({selector, text, contains, limit}) => {
 }"""
 
 
-# JS used by get_state(): the texts of all model responses on the page,
-# in DOM order. Prefers top-level <model-response> elements; nested
-# matches (a message-content inside a model-response) are dropped so
-# one reply is never counted twice.
-_RESPONSES_JS = """() => {
+# JS used by get_state(): the texts of all model responses on the
+# page, in DOM order. STRUCTURAL (see the extraction config block):
+# pass 1 collects response containers document-wide (top-level
+# <model-response> preferred; nested matches — a message-content
+# inside a model-response, a model-response inside a
+# response-container — are dropped so one reply is never counted
+# twice). Pass 2 runs ONLY when pass 1 found nothing: Task chats
+# whose responses nest under the task/agent region instead of
+# rendering as top-level response containers (live case: work
+# content readable, reply bodies extracted as 0). Selector lists
+# arrive as the argument, from the config block in Python.
+_RESPONSES_JS = """(cfg) => {
   const isVisible = (el) => {
     const r = el.getBoundingClientRect();
     if (!r || r.width === 0 || r.height === 0) return false;
     const s = window.getComputedStyle(el);
     return s.display !== 'none' && s.visibility !== 'hidden';
   };
-  let nodes = Array.from(document.querySelectorAll('model-response'));
-  if (!nodes.length)
-    nodes = Array.from(document.querySelectorAll('.model-response-text'));
-  if (!nodes.length)
-    nodes = Array.from(document.querySelectorAll('message-content'));
-  nodes = nodes.filter(
+  const leafMost = (nodes) => nodes.filter(
     n => !nodes.some(m => m !== n && m.contains(n)));
-  return nodes.filter(isVisible)
-              .map(n => ((n.innerText || '') + '').trim());
+  const collect = (roots, selector) => {
+    let nodes = [];
+    for (const root of roots) {
+      try {
+        nodes = nodes.concat(
+          Array.from(root.querySelectorAll(selector)));
+      } catch (e) { /* a bad selector yields nothing, not a crash */ }
+    }
+    return leafMost(nodes).filter(isVisible)
+      .map(n => ((n.innerText || '') + '').trim())
+      .filter(t => t);
+  };
+  const direct = collect([document], cfg.containers);
+  if (direct.length) return direct;
+  const regions = [];
+  try {
+    regions.push(...Array.from(
+      document.querySelectorAll(cfg.taskRegions)));
+  } catch (e) { /* no regions: the empty result stands */ }
+  if (!regions.length) return [];
+  return collect(leafMost(regions), cfg.inTask);
 }"""
 
 
@@ -899,15 +1104,20 @@ _DIALOGS_JS = """() => {
 }"""
 
 
-# JS used by get_agents(): candidate agent/step entries from the
-# Task-mode UI. Two passes (see AGENT_CONTAINER_SELECTORS):
-# structural candidates from the container selectors, and a
-# text-pattern pass over visible elements whose short text carries
-# a status keyword. Both passes keep only leaf-most elements (a
-# container holding all steps is not itself a step). Returns raw
-# candidate texts — status mapping happens in Python
-# (_agent_status_from_text) so it is unit-testable.
-_AGENTS_JS = """(containerSelector) => {
+# JS used by get_agents() / get_state(): the Task-mode agent
+# panel, read STRUCTURALLY (see the extraction config block).
+# Finds the agent PANEL by its structural markers, then reads
+# step entries from INSIDE the panel only — the conversation
+# transcript is never scanned, so prose in a reply can never
+# become a phantom agent. Per step it reports the step's text
+# plus the step's OWN status evidence (a data-status/data-state
+# attribute, a status icon's name, a spinner's presence, and the
+# status element's short label); mapping that evidence to a
+# status happens in Python (_agent_status_from_structure) so it
+# is unit-testable. Also reports the page's readyState and
+# whether the app has mounted, so the caller can say WHY a
+# capture found nothing (page_loading vs panel_not_found).
+_AGENTS_JS = """(cfg) => {
   const isVisible = (el) => {
     const r = el.getBoundingClientRect();
     if (!r || r.width === 0 || r.height === 0) return false;
@@ -916,38 +1126,103 @@ _AGENTS_JS = """(containerSelector) => {
   };
   const leafMost = (nodes) => nodes.filter(
     n => !nodes.some(m => m !== n && n.contains(m)));
-  const pack = (el, source) => ({
-    text: ((el.innerText || '') + '').trim().slice(0, 400),
-    tag: el.tagName.toLowerCase(),
-    class: (el.getAttribute('class') || '').slice(0, 120),
-    source,
-  });
-  const found = [];
-  let structural = [];
+  const qsa = (root, selector) => {
+    try {
+      return Array.from(root.querySelectorAll(selector));
+    } catch (e) { return []; }
+  };
+  let appMounted = false;
   try {
-    structural = Array.from(
-      document.querySelectorAll(containerSelector));
-  } catch (e) { structural = []; }
-  for (const el of leafMost(structural.filter(isVisible)))
-    found.push(pack(el, 'container'));
-  const KEYWORDS = ['実行中', '処理中', '進行中', '生成中', '検索中',
-                    '完了', '停止', '中止', 'エラー', '失敗',
-                    'Working', 'Running', 'Done', 'Stopped',
-                    'Error', 'Failed', 'Thinking', 'Searching'];
-  let textual = [];
-  for (const el of document.querySelectorAll('body *')) {
-    if (!isVisible(el)) continue;
-    const t = ((el.innerText || '') + '').trim();
-    if (!t || t.length > 200) continue;
-    if (KEYWORDS.some(k => t.includes(k))) textual.push(el);
+    appMounted = document.querySelectorAll(cfg.appRoots).length > 0;
+  } catch (e) { appMounted = false; }
+  const out = {
+    panel_found: false,
+    panel: null,
+    entries: [],
+    ready_state: document.readyState || '',
+    app_mounted: appMounted,
+  };
+  const panels = leafMost(
+    qsa(document, cfg.panels).filter(isVisible));
+  if (!panels.length) return out;
+  out.panel_found = true;
+  const p0 = panels[0];
+  out.panel = {
+    tag: p0.tagName.toLowerCase(),
+    class: (p0.getAttribute('class') || '').slice(0, 120),
+    aria_label: p0.getAttribute('aria-label'),
+  };
+  const seen = new Set();
+  for (const panel of panels) {
+    for (const step of leafMost(qsa(panel, cfg.steps))) {
+      if (!isVisible(step)) continue;
+      const text = ((step.innerText || '') + '').trim()
+        .slice(0, 400);
+      if (!text || seen.has(text)) continue;
+      seen.add(text);
+      let statusEl = null;
+      for (const cand of qsa(step, cfg.status)) {
+        if (isVisible(cand)) { statusEl = cand; break; }
+      }
+      let statusAttr = null;
+      for (const holder of [step, statusEl]) {
+        if (!holder || statusAttr) continue;
+        for (const attr of cfg.statusAttrs) {
+          const v = holder.getAttribute(attr);
+          if (v) { statusAttr = v; break; }
+        }
+      }
+      let statusIcon = null;
+      const iconScopes = statusEl ? [statusEl, step] : [step];
+      for (const scope of iconScopes) {
+        if (statusIcon) break;
+        for (const icon of qsa(scope, cfg.icons)) {
+          if (!isVisible(icon)) continue;
+          statusIcon = icon.getAttribute('data-mat-icon-name')
+            || icon.getAttribute('data-icon-name')
+            || ((icon.innerText || '') + '').trim()
+            || null;
+          if (statusIcon) break;
+        }
+      }
+      out.entries.push({
+        text,
+        tag: step.tagName.toLowerCase(),
+        class: (step.getAttribute('class') || '').slice(0, 120),
+        status_text: statusEl
+          ? ((statusEl.innerText || '') + '').trim().slice(0, 80)
+          : null,
+        status_attr: statusAttr,
+        status_icon: statusIcon,
+        spinner: qsa(step, cfg.spinners).some(isVisible),
+        source: 'panel',
+      });
+      if (out.entries.length >= 60) return out;
+    }
   }
-  for (const el of leafMost(textual)) {
-    const p = pack(el, 'text');
-    if (p.text && !found.some(f => f.text === p.text))
-      found.push(p);
-  }
-  return found.slice(0, 60);
+  return out;
 }"""
+
+# The evaluate() argument for _RESPONSES_JS: the reply selector
+# lists from the extraction config block, joined for
+# querySelectorAll. Built once at import.
+_RESPONSES_CFG = {
+    "containers": ", ".join(REPLY_CONTAINER_SELECTORS),
+    "taskRegions": ", ".join(REPLY_TASK_REGION_SELECTORS),
+    "inTask": ", ".join(REPLY_IN_TASK_SELECTORS),
+}
+
+# The evaluate() argument for _AGENTS_JS: the agent-panel
+# selector lists from the extraction config block.
+_AGENTS_CFG = {
+    "panels": ", ".join(AGENT_PANEL_SELECTORS),
+    "steps": ", ".join(AGENT_STEP_SELECTORS),
+    "status": ", ".join(AGENT_STATUS_SELECTORS),
+    "statusAttrs": list(AGENT_STATUS_ATTRS),
+    "icons": ", ".join(AGENT_STATUS_ICON_SELECTORS),
+    "spinners": ", ".join(AGENT_SPINNER_SELECTORS),
+    "appRoots": ", ".join(APP_ROOT_SELECTORS),
+}
 
 
 # JS used by get_models(): the entries of the OPEN model-picker
@@ -1526,6 +1801,12 @@ class GeminiDriver:
         self._ctx: BrowserContext | None = None
         self._chats: dict[str, ChatSession] = {}
         self._lock = asyncio.Lock()
+        # The task currently holding _lock through
+        # hold_operation_lock() (None while free or while a raw
+        # holder has it). Lets a capture tell "the lock is mine"
+        # (the watcher's state pass holds it around get_state)
+        # from "another operation is in flight" (driver_busy).
+        self._lock_owner: asyncio.Task | None = None
         self._login_mode = False
         self._xvnc_proc: asyncio.subprocess.Process | None = None
         # Account label, set by DriverRegistry when it creates the
@@ -1650,6 +1931,22 @@ class GeminiDriver:
         driver means a live operation is in flight, so the watcher
         skips that chat this tick instead of racing it."""
         return self._lock
+
+    @contextlib.asynccontextmanager
+    async def hold_operation_lock(self):
+        """Acquire the operation lock, recording the holding task
+        in _lock_owner for the duration. All long driver
+        operations (and the watcher, for its state pass) take the
+        lock through here so _scrape_agents_detailed can tell a
+        lock held by the caller's own call chain (the capture may
+        proceed) from one held by another operation
+        (driver_busy)."""
+        async with self._lock:
+            self._lock_owner = asyncio.current_task()
+            try:
+                yield
+            finally:
+                self._lock_owner = None
 
     @property
     def in_login_mode(self) -> bool:
@@ -2502,7 +2799,7 @@ class GeminiDriver:
         this profile's zombie Chromes and stale locks BEFORE
         launching, and if the launch still fails, sweep once more
         and retry exactly ONCE before raising."""
-        async with self._lock:
+        async with self.hold_operation_lock():
             # Closing the headless context releases the profile lock so
             # the headed instance can use the same profile dir.
             await self.close()
@@ -2547,7 +2844,7 @@ class GeminiDriver:
         """Leave login-handover mode: stop the headed browser and the
         VNC stack, relaunch the normal headless browser on the same
         profile, and report the resulting status."""
-        async with self._lock:
+        async with self.hold_operation_lock():
             await self.close()
             self._login_mode = False
             await self._stop_vnc_stack()
@@ -3018,6 +3315,29 @@ class GeminiDriver:
             return "done"
         return "unknown"
 
+    @classmethod
+    def _agent_status_from_structure(cls, cand: dict) -> str:
+        """Map one panel step's STRUCTURAL status evidence to a
+        status: the step's own data-status/data-state attribute,
+        its status icon, a visible spinner, or its status
+        element's short label — in that order. The step's body
+        text is NEVER consulted: prose in the entry ("…は実行中
+        です" inside a work summary, 「テスト失敗1件」 in a
+        result) is content, not state (live false positives,
+        2026-12-09). Pure — fixture-tested."""
+        attr = str(cand.get("status_attr") or "").strip().lower()
+        if attr in AGENT_STATUS_ATTR_MAP:
+            return AGENT_STATUS_ATTR_MAP[attr]
+        icon = str(cand.get("status_icon") or "").strip().lower()
+        if icon in AGENT_STATUS_ICON_MAP:
+            return AGENT_STATUS_ICON_MAP[icon]
+        if cand.get("spinner"):
+            return "running"
+        status_text = str(cand.get("status_text") or "").strip()
+        if status_text:
+            return cls._agent_status_from_text(status_text)
+        return "unknown"
+
     # A verbatim completion timestamp as the Task UI might show
     # one: a full date, a JP month/day date, or a bare clock time
     # (24h, or with AM/PM / 午前・午後). Matched as a SUBSTRING and
@@ -3067,14 +3387,18 @@ class GeminiDriver:
     @classmethod
     def _agent_entries_from_candidates(cls,
                                        candidates: list) -> list[dict]:
-        """Turn _AGENTS_JS candidates into agent entries:
+        """Turn _AGENTS_JS panel entries into agent entries:
         {label, status, activity, result_excerpt, completed_at,
         text, source}.
 
           label          the entry's first line (<=120 chars)
-          status         from the UI's own words
-                         (_agent_status_from_text over the whole
-                         entry text)
+          status         from the step's OWN status evidence
+                         (_agent_status_from_structure) when the
+                         candidate carries structural fields —
+                         the shape _AGENTS_JS returns; a legacy
+                         candidate without them (older fixtures)
+                         falls back to _agent_status_from_text
+                         over the entry text
           activity       the latest work line the entry shows:
                          its LAST line when it has more than one
                          (skipping a trailing completion-timestamp
@@ -3104,7 +3428,11 @@ class GeminiDriver:
                      if ln.strip()]
             if not lines:
                 lines = [text]
-            status = cls._agent_status_from_text(text)
+            status = (cls._agent_status_from_structure(cand)
+                      if any(key in cand for key in
+                             ("status_text", "status_attr",
+                              "status_icon", "spinner"))
+                      else cls._agent_status_from_text(text))
             completed_at = cls._agent_completed_at(lines)
             activity = None
             if len(lines) >= 2:
@@ -3140,29 +3468,109 @@ class GeminiDriver:
             })
         return entries
 
+    async def _scrape_agents_detailed(
+            self, page: Page,
+            expected_chat_id: str | None = None) -> dict:
+        """One agent-panel capture, WITH its failure reason:
+        {agents, raw_texts, panel_found, panel, capture_reason,
+        note}.
+
+        capture_reason is one of CAPTURE_REASONS — WHY the
+        capture produced what it did, so "no panel on this page"
+        (panel_not_found: a plain chat, or a finished Task chat
+        whose panel is not rendered) is never confused with "the
+        page never loaded" (page_loading), "the region wall is
+        up" (region_restricted), "the browser is down"
+        (browser_down), "another operation holds the driver"
+        (driver_busy), or "this page is not the requested chat"
+        (chat_unverified). Agents come ONLY from a positively
+        identified panel (see _AGENTS_JS); a missing panel yields
+        agents=[] — never a transcript-derived guess."""
+        empty = {"agents": [], "raw_texts": [], "panel_found": False,
+                 "panel": None, "capture_reason": CAPTURE_OK,
+                 "note": None}
+        if self._lock.locked() \
+                and self._lock_owner is not asyncio.current_task():
+            return {**empty, "capture_reason": CAPTURE_DRIVER_BUSY,
+                    "note": "another driver operation is in flight; "
+                            "the panel was not read"}
+        is_closed = getattr(page, "is_closed", None)
+        if callable(is_closed) and is_closed():
+            return {**empty, "capture_reason": CAPTURE_BROWSER_DOWN,
+                    "note": "the chat page is closed"}
+        if expected_chat_id not in (None, "new") \
+                and self._chat_id_from_url(page.url) \
+                != expected_chat_id:
+            return {**empty,
+                    "capture_reason": CAPTURE_CHAT_UNVERIFIED,
+                    "note": "the page is not the requested chat; "
+                            "the panel was not read"}
+        try:
+            data = await page.evaluate(_AGENTS_JS, _AGENTS_CFG)
+        except Exception as exc:  # noqa: BLE001 - classified below
+            lowered = str(exc).lower()
+            if "closed" in lowered or "crashed" in lowered:
+                return {**empty,
+                        "capture_reason": CAPTURE_BROWSER_DOWN,
+                        "note": f"panel capture failed: {exc!r}"}
+            return {**empty,
+                    "capture_reason": CAPTURE_PANEL_NOT_FOUND,
+                    "note": f"panel capture failed: {exc!r}"}
+        if not isinstance(data, dict):
+            return {**empty,
+                    "capture_reason": CAPTURE_PANEL_NOT_FOUND,
+                    "note": "panel capture returned no data"}
+        candidates = data.get("entries") or []
+        agents = self._agent_entries_from_candidates(candidates)
+        raw = [str(c.get("text") or "")[:300]
+               for c in candidates if c.get("text")]
+        if data.get("panel_found"):
+            return {"agents": agents, "raw_texts": raw[:50],
+                    "panel_found": True, "panel": data.get("panel"),
+                    "capture_reason": CAPTURE_OK, "note": None}
+        # No panel: say why, in precedence order — a page still
+        # loading and the region wall both render panel-less
+        # pages that must not read as "plain chat".
+        if data.get("ready_state") != "complete" \
+                or not data.get("app_mounted"):
+            return {**empty, "capture_reason": CAPTURE_PAGE_LOADING,
+                    "note": "the page is still loading; the agent "
+                            "panel was not rendered yet"}
+        if await self._page_shows_region_wall(page):
+            return {**empty,
+                    "capture_reason": CAPTURE_REGION_RESTRICTED,
+                    "note": "the region-restriction wall is up; "
+                            "no agent panel exists on it"}
+        return {**empty, "capture_reason": CAPTURE_PANEL_NOT_FOUND,
+                "note": "no Task agent panel is present on this "
+                        "page (structural selectors only; the "
+                        "transcript is never scanned for agents)"}
+
     async def _scrape_agents(self, page: Page) -> list[dict]:
         """The agent entries visible on a chat page (see
         get_agents). Never raises: an unreadable page yields []
         (no agents seen) rather than failing the caller —
-        get_state uses this on its hot path."""
-        try:
-            candidates = await page.evaluate(
-                _AGENTS_JS, AGENT_CONTAINER_SELECTORS)
-        except Exception:  # noqa: BLE001 - no evidence
-            return []
-        return self._agent_entries_from_candidates(candidates)
+        get_state's hot path and the idle check use this; callers
+        that need the WHY use _scrape_agents_detailed."""
+        detailed = await self._scrape_agents_detailed(page)
+        return detailed["agents"]
 
     @_crash_guarded
     async def get_agents(self, chat_id: str) -> dict:
-        """What the Task-mode UI itself shows about its internal
-        agents/steps for this chat: the visible step entries with
-        their label and displayed status, plus the raw candidate
-        texts the entries were derived from. UI-visible information
-        ONLY: when the page exposes nothing agent-like, returns
-        {agents: [], raw_texts: [...], note} — agent counts are
-        never invented. Patterns (AGENT_CONTAINER_SELECTORS +
-        status keywords) are first-cut and recalibratable from the
-        raw_texts this returns on a live running Task chat.
+        """What the Task-mode UI's agent PANEL shows about its
+        internal agents/steps for this chat: the panel's step
+        entries with their label and displayed status, plus the
+        raw panel texts the entries were derived from.
+        UI-visible information ONLY, and STRUCTURAL: entries are
+        read from inside a positively identified agent panel
+        (AGENT_PANEL_SELECTORS) and each status from the step's
+        own status element — the conversation transcript is
+        never scanned, so a reply's prose cannot fabricate an
+        agent or a state. When no panel is present, returns
+        {agents: [], panel_found: false, capture_reason, note}
+        naming WHY (panel_not_found / page_loading /
+        region_restricted / ...); agent counts are never
+        invented.
 
         parent_state / task_state follow the supervision rule
         (P0-1): task_state is "generating" while the parent OR
@@ -3172,29 +3580,17 @@ class GeminiDriver:
         parent_state = ("generating"
                         if await self._is_generating(page)
                         else "finished")
-        try:
-            candidates = await page.evaluate(
-                _AGENTS_JS, AGENT_CONTAINER_SELECTORS)
-        except Exception as exc:  # noqa: BLE001 - reported honestly
-            return {"agents": [], "raw_texts": [],
-                    "parent_state": parent_state,
-                    "task_state": parent_state,
-                    "note": f"agent scrape failed: {exc!r}"}
-        agents = self._agent_entries_from_candidates(candidates)
-        raw = [str(c.get("text") or "")[:300]
-               for c in candidates if c.get("text")]
-        note = None
-        if not agents:
-            note = ("no agent/step-like entries are visible in "
-                    "this chat's UI (the chat may not be a Task "
-                    "chat, or the AGENT_CONTAINER_SELECTORS / "
-                    "status-keyword patterns need calibration "
-                    "against a live running Task chat)")
-        return {"agents": agents, "raw_texts": raw[:50],
+        detailed = await self._scrape_agents_detailed(
+            page, expected_chat_id=chat_id)
+        return {"agents": detailed["agents"],
+                "raw_texts": detailed["raw_texts"],
+                "panel_found": detailed["panel_found"],
+                "panel": detailed["panel"],
+                "capture_reason": detailed["capture_reason"],
                 "parent_state": parent_state,
-                "task_state": compute_task_state(parent_state,
-                                                  agents),
-                "note": note}
+                "task_state": compute_task_state(
+                    parent_state, detailed["agents"]),
+                "note": detailed["note"]}
 
     # -- helpers -----------------------------------------------------------
 
@@ -3508,7 +3904,7 @@ class GeminiDriver:
 
     @_crash_guarded
     async def new_chat(self) -> dict:
-        async with self._lock:
+        async with self.hold_operation_lock():
             page = await self._page_for("new")
             await self._require_login(page)
             # Clicking "New chat" resets to a fresh conversation; the URL
@@ -4072,7 +4468,7 @@ class GeminiDriver:
                           task_mode: bool = False,
                           model: str | None = None,
                           strict_model: bool = False) -> dict:
-        async with self._lock:
+        async with self.hold_operation_lock():
             page = await self._page_for(chat_id)
             await self._require_login(page)
             notes: dict = {}
@@ -4164,7 +4560,8 @@ class GeminiDriver:
         """One reply-extraction pass; a JS failure reads as no
         replies yet, never as a crash."""
         try:
-            return await page.evaluate(_RESPONSES_JS) or []
+            return await page.evaluate(
+                _RESPONSES_JS, _RESPONSES_CFG) or []
         except Exception:  # noqa: BLE001 - report empty, not a crash
             return []
 
@@ -4198,11 +4595,10 @@ class GeminiDriver:
     async def get_state(self, chat_id: str) -> dict:
         page = await self._page_for(chat_id)
         generating = await self._is_generating(page)
-        # Extract via JS: top-level response containers only, in DOM
-        # order. The old locator over the SEL_RESPONSE union matched
-        # nested nodes (a model-response AND the message-content
-        # inside it), inflating response_count and risking an inner
-        # fragment as "the reply". all_replies is included so a wrong
+        # Extract via JS: structural response containers, in DOM
+        # order (see _RESPONSES_JS — pass 1 document-wide, pass 2
+        # inside the task region for Task chats whose responses
+        # nest there). all_replies is included so a wrong
         # extraction is diagnosable from the tool result alone.
         # On an existing chat the extraction is patient (see
         # _extract_replies_patient): the conversation may still be
@@ -4220,13 +4616,27 @@ class GeminiDriver:
                         "finished" if replies else "unknown")
         # Agent separation (P0-1): the parent's own state is only
         # half the story in Task mode — the parent row can read
-        # finished while its sub-agents still run. Scrape the
-        # agent entries the UI shows and compute the task state
-        # from BOTH: "state" IS the task state, so every existing
-        # consumer (watcher, ledger, wait tools) inherits the
-        # rule — a chat is finished only when the parent finished
-        # AND no agent is running.
-        agents = await self._scrape_agents(page)
+        # finished while its sub-agents still run. Capture the
+        # agent panel STRUCTURALLY (panel-scoped, status from the
+        # steps' own status elements — never transcript keywords)
+        # and compute the task state from BOTH: "state" IS the
+        # task state, so every existing consumer (watcher, ledger,
+        # wait tools) inherits the rule — a chat is finished only
+        # when the parent finished AND no agent is running. The
+        # capture carries its reason (capture_reason): when it
+        # says the page was mid-load, settle once and capture
+        # again before classifying, so a rendering race never
+        # reads as a finished/empty chat.
+        capture = await self._scrape_agents_detailed(
+            page, expected_chat_id=chat_id)
+        if capture["capture_reason"] == CAPTURE_PAGE_LOADING:
+            await asyncio.sleep(STATE_SETTLE_WAIT)
+            capture = await self._scrape_agents_detailed(
+                page, expected_chat_id=chat_id)
+            generating = await self._is_generating(page)
+            parent_state = ("generating" if generating else
+                            "finished" if replies else "unknown")
+        agents = capture["agents"]
         task_state = compute_task_state(parent_state, agents)
         result = {
             "chat_id": chat_id,
@@ -4234,6 +4644,8 @@ class GeminiDriver:
             "parent_state": parent_state,
             "task_state": task_state,
             "agents": agents,
+            "panel_found": capture["panel_found"],
+            "capture_reason": capture["capture_reason"],
             "latest_reply": latest,
             "all_replies": replies,
             "response_count": len(replies),
@@ -4257,8 +4669,12 @@ class GeminiDriver:
             result["state"] = result["task_state"] = "generating"
         elif result["state"] == "unknown" and chat_id != "new":
             # An unreadable chat page may be the region wall, not
-            # an unverifiable chat: the wall is its own class.
-            if await self._page_shows_region_wall(page):
+            # an unverifiable chat: the wall is its own class. The
+            # panel capture already classified it when it ran;
+            # fall back to a direct wall read when it did not.
+            if capture["capture_reason"] == CAPTURE_REGION_RESTRICTED:
+                result["error_kind"] = "region_restricted"
+            elif await self._page_shows_region_wall(page):
                 result["error_kind"] = "region_restricted"
             else:
                 result["error_kind"] = "chat_unverified"

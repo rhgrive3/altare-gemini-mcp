@@ -367,8 +367,18 @@ class ChatWatcher:
             entry["next_due"] = self._monotonic() + self.interval
             return "skipped_busy"
         try:
-            async with lock:
-                result = await self._state_pass(label, chat_id)
+            # Take the lock through the driver's owner-tracking
+            # hold when it offers one, so the state pass's own
+            # panel capture does not read its own lock as
+            # driver_busy; duck-typed drivers without it get the
+            # raw lock, as before.
+            hold = getattr(driver, "hold_operation_lock", None)
+            if callable(hold):
+                async with hold():
+                    result = await self._state_pass(label, chat_id)
+            else:
+                async with lock:
+                    result = await self._state_pass(label, chat_id)
         except Exception as exc:  # noqa: BLE001 - counts as a failure
             skip = _launch_skip_reason(exc=exc)
             if skip is not None:
