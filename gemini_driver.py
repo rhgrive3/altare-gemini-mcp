@@ -43,6 +43,7 @@ from playwright.async_api import (
 )
 
 from supervision import compute_task_state
+import warp
 
 GEMINI_BASE = "https://gemini.google.com"
 GEMINI_APP = GEMINI_BASE + "/app"
@@ -1626,6 +1627,16 @@ class GeminiDriver:
             ctx_kwargs["channel"] = self.browser_channel
         if launch_timeout_ms is not None:
             ctx_kwargs["timeout"] = launch_timeout_ms
+        # Egress proxy (warp.py): resolved fresh on EVERY launch —
+        # with WARP_ENABLED the proxy applies only while the
+        # tunnel probes connected, and a dead tunnel means this
+        # launch goes direct rather than into a black hole. This
+        # one decision point covers the headed login handover too:
+        # it launches through this same method (start(headless=
+        # False) via _launch_headed).
+        proxy_server = await warp.effective_proxy()
+        if proxy_server:
+            ctx_kwargs["proxy"] = {"server": proxy_server}
         self._ctx = await self._pw.chromium.launch_persistent_context(
             self.profile_dir,
             headless=headless,

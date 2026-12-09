@@ -53,6 +53,20 @@ Env vars:
                polling. "0" disables it entirely.
   WATCH_FILE   watch-set path (default /data/watch.json — under
                the data folder so the set survives redeploys)
+  WARP_ENABLED "1"/"true" routes the browsers' egress through
+               Cloudflare WARP (warp.py): a supervised usque
+               subprocess exposes a SOCKS5 proxy on
+               127.0.0.1:11080, and launches use it ONLY while a
+               probe through the tunnel reports WARP egress —
+               otherwise launches go direct. Default OFF. The
+               free WARP account is registered at runtime into
+               WARP_DIR (default /data/warp — under the data
+               folder so it survives redeploys); no account is
+               baked into the image.
+  PROXY_SERVER static proxy ("socks5://host:port") applied to
+               every browser launch when WARP is NOT enabled;
+               ignored while WARP_ENABLED is set (WARP-or-direct
+               is the whole decision then).
   MAX_BROWSERS cap on simultaneously running account browsers
                (default 2 — the 4 GiB container cannot run more;
                profiles on disk are unlimited). Before a launch
@@ -124,6 +138,7 @@ from supervision import (
     send_fingerprint,
 )
 from watcher import ChatWatcher, WatchStore, parse_watcher_enabled
+import warp
 
 # Core dumps FIRST, before anything else in this process runs:
 # Chrome crashes used to litter the container home with core.*
@@ -167,10 +182,11 @@ verifier = StaticTokenVerifier(
 @asynccontextmanager
 async def _app_lifespan(_app):
     """App startup/shutdown: run the resident chat watcher
-    (watcher.py) for the app's lifetime. The watcher global is
-    created further below with the registry/ledger — it is
-    resolved here at startup time, not at import time. A watcher
-    failure never fails startup."""
+    (watcher.py) for the app's lifetime, and the WARP egress
+    supervisor (warp.py — a no-op unless WARP_ENABLED is set).
+    The watcher global is created further below with the
+    registry/ledger — it is resolved here at startup time, not
+    at import time. Neither failure ever fails startup."""
     w = globals().get("watcher")
     if w is not None:
         try:
@@ -192,9 +208,21 @@ async def _app_lifespan(_app):
             except Exception as exc:  # noqa: BLE001
                 print(f"[watcher] ledger adoption failed: {exc!r}",
                       flush=True)
+    # WARP egress supervisor (warp.py): supervises the usque
+    # tunnel subprocess when WARP_ENABLED is set; disabled it
+    # starts nothing. Best-effort like the watcher — a WARP
+    # failure degrades launches to direct, never startup.
+    try:
+        await warp.start()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[warp] startup failed: {exc!r}", flush=True)
     try:
         yield
     finally:
+        try:
+            await warp.stop()
+        except Exception:  # noqa: BLE001
+            pass
         if w is not None:
             try:
                 await w.stop()
@@ -551,7 +579,10 @@ async def browser_status() -> dict:
     {url, region_wall}, and the top level carries "server":
     {pid, headless, tool_count} — session-comparison diagnostics
     so two MCP clients can verify they are connected to the same
-    server process and the same browsers, tab for tab."""
+    server process and the same browsers, tab for tab. "warp"
+    reports the optional WARP egress (warp.py): {enabled,
+    connected, egress_loc, proxy_applied} — the last known probe
+    state; building this report never probes or launches."""
     try:
         result = await registry.get("default").status()
         accounts = {}
@@ -566,6 +597,7 @@ async def browser_status() -> dict:
             tool_count = None
         return {**result, "accounts": accounts,
                 "zombies_swept_total": registry.zombies_swept_total,
+                "warp": warp.status(),
                 "server": {"pid": os.getpid(), "headless": HEADLESS,
                            "tool_count": tool_count}}
     except Exception as exc:  # noqa: BLE001 - surface, don't crash the tool
