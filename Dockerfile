@@ -70,6 +70,11 @@ RUN pip install -r requirements.txt
 # died on a 222 MB layer, so no layer should approach that size. If a
 # future Chrome adds a dependency, its own install below still pulls
 # it — correctness holds, only the split point shifts.
+# libatomic1 + libstdc++6 are NOT for Chrome: the Playwright wheel's
+# bundled Node driver needs libatomic.so.1, which the fat base used
+# to provide silently and python:slim does not — without it every
+# browser launch died at driver start (observed live 2026-12-09:
+# "error while loading shared libraries: libatomic.so.1").
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC \
         apt-get install -y --no-install-recommends \
@@ -80,6 +85,7 @@ RUN apt-get update \
         libcairo2 libcups2 libcurl3-gnutls libdbus-1-3 libexpat1 \
         libgbm1 libglib2.0-0 libgtk-3-0 libnspr4 libnss3 \
         libpango-1.0-0 libudev1 libvulkan1 libx11-6 libxcb1 \
+        libatomic1 libstdc++6 \
         libxcomposite1 libxdamage1 libxext6 libxfixes3 \
         libxkbcommon0 libxrandr2 xdg-utils \
     && rm -rf /var/lib/apt/lists/*

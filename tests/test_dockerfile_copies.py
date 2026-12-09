@@ -52,3 +52,9 @@ def test_slim_base_image():
         "system Google Chrome (channel=\"chrome\") is not installed")
     assert "fonts-noto-cjk" in dockerfile, (
         "CJK fonts missing — Chrome would render Japanese UI as tofu")
+    assert "libatomic1" in dockerfile, (
+        "libatomic1 missing — the Playwright driver's bundled Node "
+        "needs libatomic.so.1 and python:slim does not ship it")
+    assert "libstdc++6" in dockerfile, (
+        "libstdc++6 missing — the Playwright driver's bundled Node "
+        "needs the C++ runtime and python:slim does not ship it")
