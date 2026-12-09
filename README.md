@@ -539,19 +539,51 @@ timeout_seconds)` polls every ~5 s and returns the moment one
 target finishes (server-side cap 600 s, clamping reported);
 `gemini_batch_get_state(targets)` is the one-call snapshot.
 `gemini_get_agents(account, chat_id)` reports the agent/step
-entries the Task-mode UI itself displays — per agent `{label,
-status, activity, result_excerpt, completed_at, text, source}`
-plus `parent_state` / `task_state` (see "Supervision") and the
-raw texts they came from — UI-visible information only; when
-nothing agent-like is shown it returns an empty list with a note
-rather than inventing counts. `activity` is the latest work line
-the entry shows, `result_excerpt` the result text it shows once
-finished (≤300 chars), `completed_at` a timestamp the entry
-itself displays verbatim; fields the UI does not show are `null`,
-never reconstructed. Its scrape patterns
-(`AGENT_CONTAINER_SELECTORS` + status keywords in
-`gemini_driver.py`) are first-cut and meant to be tightened from
-the `raw_texts` of a live running Task chat.
+entries the Task-mode UI's agent panel displays — per agent
+`{label, status, activity, result_excerpt, completed_at, text,
+source}` plus `parent_state` / `task_state` (see "Supervision"),
+`panel_found`, `capture_reason`, and the raw panel texts they
+came from — UI-visible information only; when no panel is
+present it returns an empty list with the reason rather than
+inventing counts. `activity` is the latest work line the entry
+shows, `result_excerpt` the result text it shows once finished
+(≤300 chars), `completed_at` a timestamp the entry itself
+displays verbatim; fields the UI does not show are `null`,
+never reconstructed.
+
+**Structural extraction rule.** Agent and reply extraction is
+structural, never keyword-based. Agents are read ONLY from
+inside a positively identified agent panel
+(`AGENT_PANEL_SELECTORS` in `gemini_driver.py`); each agent's
+status comes from the step's OWN status element — a
+`data-status`/`data-state` attribute, a status icon, a spinner,
+or the status element's short label — never from the step's
+body text, and the conversation transcript is never scanned
+for agents. (The previous keyword text pass classified a reply
+merely saying 「テスト失敗1件」 as a sub-agent error and read
+finished chats as generating because their work reports
+contained 「実行中」.) `task_state`/`parent_state` are computed
+only from the panel's status elements and the composer's
+Stop-button state. Replies are extracted from response
+containers, with a second pass inside the task/agent region
+for Task chats whose responses nest there instead of rendering
+as top-level `<model-response>` elements. All selector lists
+live in one config block at the top of `gemini_driver.py`, so
+calibrating against the live Task UI is a one-place edit; the
+`raw_texts` `gemini_get_agents` returns are the calibration
+data.
+
+**Capture reasons.** When an agent/state capture cannot run or
+finds nothing, `gemini_get_state` and `gemini_get_agents`
+report `capture_reason` — WHY, as one of `ok`,
+`panel_not_found` (no Task panel on this page: a plain chat,
+or a finished Task chat whose panel is not rendered),
+`page_loading` (the page was still rendering; `gemini_get_state`
+waits and captures once more before reporting),
+`region_restricted` (the region wall is up), `browser_down`,
+`driver_busy` (another operation holds the driver), and
+`chat_unverified` (the page is not the requested chat) —
+instead of one generic unknown/empty.
 
 ### Supervision
 

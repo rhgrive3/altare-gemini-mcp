@@ -1666,23 +1666,30 @@ async def gemini_batch_get_state(targets: list) -> dict:
 @mcp.tool
 async def gemini_get_agents(account: str = "default",
                             chat_id: str = "") -> dict:
-    """What the Task-mode UI itself shows about its internal
-    agents/steps for one chat: {agents: [{label, status, activity,
-    result_excerpt, completed_at, text, source}], raw_texts,
-    parent_state, task_state, note}. Status is read from the UI's
-    own words (running / done / stopped / error / unknown);
-    activity is the latest work line the entry shows,
-    result_excerpt the result text it shows once finished,
-    completed_at a timestamp the entry itself displays verbatim
-    — fields the UI does not show are null, never invented.
-    task_state follows the supervision rule: "generating" while
-    the parent OR any agent is still running. This is
-    UI-visible information only — when the page exposes nothing
-    agent-like, agents is empty and the note says so; counts are
-    never invented. The scrape patterns are first-cut (see
-    AGENT_CONTAINER_SELECTORS in gemini_driver.py) and the
-    returned raw_texts are the calibration data for tightening
-    them against a live running Task chat."""
+    """What the Task-mode UI's agent PANEL shows about its
+    internal agents/steps for one chat: {agents: [{label,
+    status, activity, result_excerpt, completed_at, text,
+    source}], raw_texts, panel_found, panel, capture_reason,
+    parent_state, task_state, note}. Extraction is STRUCTURAL:
+    entries are read only from inside a positively identified
+    agent panel (AGENT_PANEL_SELECTORS in gemini_driver.py) and
+    each status comes from the step's own status element —
+    never from transcript prose, so a reply mentioning a
+    failure or a running task cannot fabricate an agent or a
+    state. Status is read from the UI's own status display
+    (running / done / stopped / error / unknown); activity is
+    the latest work line the entry shows, result_excerpt the
+    result text it shows once finished, completed_at a
+    timestamp the entry itself displays verbatim — fields the
+    UI does not show are null, never invented. task_state
+    follows the supervision rule: "generating" while the
+    parent OR any agent is still running. When no panel is
+    present, agents is empty and capture_reason says WHY
+    (panel_not_found / page_loading / region_restricted /
+    browser_down / driver_busy / chat_unverified); counts are
+    never invented. The returned raw_texts are the calibration
+    data for tightening the panel selectors against a live
+    running Task chat."""
     try:
         label = sanitize_account_label(account)
         result = await registry.get(label).get_agents(chat_id)
