@@ -34,7 +34,7 @@ socket-level probe is only exercised against a dead port):
     resolved proxy is non-None — headless AND headed (the login
     handover launches through the same method)
   - browser_status carries the "warp" block and the tool count
-    is unchanged (37 — no new tool)
+    matches the current tool set (38 — gemini_set_task_mode has since been added)
 
 Run with a python that has fastmcp + playwright + httpx installed:
     python3 tests/test_warp.py
@@ -454,7 +454,7 @@ async def server_checks():
     check("browser_status warp block", result["warp"],
           {"enabled": False, "connected": False, "egress_loc": None,
            "proxy_applied": False})
-    check("tool count unchanged", result["server"]["tool_count"], 37)
+    check("tool count current", result["server"]["tool_count"], 38)
     print("all warp server checks passed")
 
 

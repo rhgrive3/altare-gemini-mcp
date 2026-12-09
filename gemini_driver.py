@@ -582,6 +582,21 @@ SEL_CHAT_BUTTON = 'button:text-is("Chat")'
 # DOM; not used for model selection.
 SEL_MODE_PICKER = 'button[aria-label^="Open mode picker"]'
 
+# Task-mode composer markers (for ensure_task_mode's input check).
+# Pill selection alone does not prove Task mode took effect: the
+# composer itself must be in its task form. The composer's prompt
+# text (its data-placeholder / aria-label) is the observable
+# difference — the EN strings below are the ones the operator's
+# convention names ("Describe a task" is the Task input; "Ask
+# Gemini" is the Chat input). Matching is substring, case-insensitive.
+# The page HEADING varies by UI language/version and is never used.
+# Other locales' strings belong here once OBSERVED — the observed
+# placeholder rides along verbatim in ensure_task_mode's evidence so
+# an unlisted locale fails closed WITH the string to add, never with
+# a guess.
+TASK_INPUT_MARKERS = ("describe a task",)
+CHAT_INPUT_MARKERS = ("ask gemini",)
+
 CHAT_URL_RE = re.compile(r"/app/([0-9a-f]{8,})")
 
 # ---------------------------------------------------------------------------
@@ -1395,6 +1410,39 @@ _TOGGLE_JS = """(label) => {
 }"""
 
 
+# JS used by _composer_facts(): facts about the composer element
+# (the same shapes SEL_PROMPT_INPUT matches). The composer's prompt
+# text lives in data-placeholder (rich-textarea) or aria-label /
+# placeholder depending on the render; all three are reported and
+# the first non-empty wins. Visibility uses the same test as
+# _TOGGLE_JS. Returns {present: false} when no visible composer
+# matches — the interpretation lives in _task_input_state().
+_COMPOSER_JS = """() => {
+  const isVisible = (el) => {
+    const r = el.getBoundingClientRect();
+    if (!r || r.width === 0 || r.height === 0) return false;
+    const s = window.getComputedStyle(el);
+    return s.display !== 'none' && s.visibility !== 'hidden';
+  };
+  const els = document.querySelectorAll(
+    'rich-textarea div[contenteditable="true"], ' +
+    'div[role="textbox"][aria-label]');
+  for (const el of els) {
+    if (!isVisible(el)) continue;
+    const placeholder = el.getAttribute('data-placeholder') ||
+      el.getAttribute('placeholder') ||
+      el.getAttribute('aria-label') || null;
+    return {
+      present: true,
+      placeholder,
+      tag: el.tagName.toLowerCase(),
+      class: (el.getAttribute('class') || '').slice(0, 200),
+    };
+  }
+  return {present: false, placeholder: null};
+}"""
+
+
 # JS used by _detect_login(): facts about the sidebar-footer account
 # chip (see SEL_ACCOUNT_AVATAR's comment). Returns structured facts
 # only — the True/None decision lives in _interpret_chip_facts() so
@@ -1702,6 +1750,22 @@ class ModelUnverified(RuntimeError):
     the post-click selection does not show it). Nothing is sent.
     The verification facts ride along on .verification so the
     caller can report exactly what the picker showed."""
+
+    def __init__(self, message: str, verification: dict) -> None:
+        super().__init__(message)
+        self.verification = verification
+
+
+class TaskModeUnverified(RuntimeError):
+    """Raised by send_prompt(task_mode=True) when Task mode could
+    not be VERIFIED as active before sending — the Chat/Task pill
+    does not verifiably show Task selected, or the composer is not
+    positively in its task form (see ensure_task_mode). Nothing is
+    sent: posting into a Chat-Mode chat when Task mode was asked
+    for is the failure this class exists to prevent. The
+    verification facts ride along on .verification so the caller
+    can report exactly what the page showed. Classified as
+    error_kind "task_mode_unverified" (supervision taxonomy)."""
 
     def __init__(self, message: str, verification: dict) -> None:
         super().__init__(message)
@@ -4164,6 +4228,122 @@ class GeminiDriver:
             result["mode_picker_seen"] = True
         return result
 
+    async def _composer_facts(self, page: Page) -> dict | None:
+        """Facts about the composer element (see _COMPOSER_JS), or
+        None when the probe itself failed — no evidence is a result
+        too, and it never reads as a usable input."""
+        try:
+            return await page.evaluate(_COMPOSER_JS)
+        except Exception:  # noqa: BLE001 - no evidence is a result too
+            return None
+
+    @staticmethod
+    def _task_input_state(facts: dict | None,
+                          placeholder_before: str | None = None,
+                          ) -> bool | None:
+        """Interpret composer facts as task-input evidence.
+
+        True — the composer is POSITIVELY in its task form: its
+        prompt text carries a known Task marker (TASK_INPUT_MARKERS),
+        or it visibly CHANGED to a different non-empty prompt when
+        Task was selected (the before/after differential — the
+        language-independent signal).
+        False — positively NOT task form: no visible composer at
+        all, or the prompt text is a known Chat marker
+        (CHAT_INPUT_MARKERS).
+        None — undecided (composer present but its prompt text is
+        neither a known marker nor a proven change); callers must
+        treat None as NOT verified, never as success.
+        """
+        if facts is None:
+            return None
+        if not facts.get("present"):
+            return False
+        text = (facts.get("placeholder") or "").strip().lower()
+        if any(marker in text for marker in TASK_INPUT_MARKERS):
+            return True
+        if any(marker in text for marker in CHAT_INPUT_MARKERS):
+            return False
+        before = (placeholder_before or "").strip().lower()
+        if text and before and text != before:
+            return True
+        return None
+
+    async def ensure_task_mode(self, page: Page) -> dict:
+        """Switch to Task mode if needed and VERIFY it is active.
+
+        The single mode routine behind gemini_set_task_mode and
+        send_prompt(task_mode=True): reads the composer, runs
+        set_task_mode (pill signatures, click only when Task is not
+        already selected, re-read after clicking), then re-reads
+        the composer. Verified ONLY when the pill verifiably shows
+        Task selected AND the composer is positively in its task
+        form (_task_input_state is True). Never types or sends
+        anything. The result carries how each half was verified
+        plus the raw evidence, so an unverified outcome says
+        exactly what the page showed.
+        """
+        facts_before = await self._composer_facts(page)
+        switch = await self.set_task_mode(page, True)
+        facts_after = await self._composer_facts(page)
+        evidence = switch.get("evidence") or {}
+        selected = evidence.get("selected_after")
+        if selected is None:
+            selected = evidence.get("selected_before")
+        input_state = self._task_input_state(
+            facts_after,
+            (facts_before or {}).get("placeholder"))
+        pill_ok = (switch.get("verified") is True
+                   and switch.get("task_mode") is True)
+        verified = bool(pill_ok and input_state is True)
+        result: dict = {
+            "mode": ("task" if verified else
+                     "chat" if selected == "Chat" else "unknown"),
+            "task_mode": True if verified else None,
+            "verified": verified,
+            "how": {
+                "pill_selected": selected,
+                "pill_verified": pill_ok,
+                "task_input": input_state,
+                "task_input_placeholder":
+                    (facts_after or {}).get("placeholder"),
+            },
+            "switch": switch,
+            "composer": {"before": facts_before, "after": facts_after},
+            "evidence": evidence,
+        }
+        if not verified:
+            reasons = []
+            if not pill_ok:
+                reasons.append(
+                    "the Task pill does not verifiably show as "
+                    f"selected (selected={selected!r})")
+            if input_state is not True:
+                reasons.append(
+                    "the composer is not positively in its task "
+                    "form (task_input="
+                    f"{input_state!r}, placeholder="
+                    f"{(facts_after or {}).get('placeholder')!r})")
+            result["warning"] = ("Task mode not verified: "
+                                 + "; ".join(reasons) + ".")
+        return result
+
+    @_crash_guarded
+    async def set_task_mode_for_chat(self, chat_id: str) -> dict:
+        """gemini_set_task_mode's driver op: open the chat (or the
+        fresh-chat view for "new"), require login, and run
+        ensure_task_mode — switch + verify, WITHOUT typing or
+        sending anything. An unverified outcome is a normal result
+        (verified: False with the evidence), not an exception."""
+        async with self.hold_operation_lock():
+            page = await self._page_for(chat_id)
+            await self._require_login(page)
+            result = await self.ensure_task_mode(page)
+            resolved = await self._current_chat_id(page)
+            return {"chat_id": (resolved if chat_id == "new"
+                                else chat_id),
+                    **result}
+
     async def set_model(self, page: Page, model: str) -> dict:
         """Select a model in the picker by visible label (e.g.
         'Neon'). Best-effort — send_prompt's strict_model path is
@@ -4473,7 +4653,22 @@ class GeminiDriver:
             await self._require_login(page)
             notes: dict = {}
             if task_mode:
-                notes["task_mode"] = await self.set_task_mode(page, True)
+                # Fail-closed (the strict_model contract, for the
+                # Chat/Task toggle): a task_mode=True send proceeds
+                # ONLY when Task mode is POSITIVELY verified —
+                # Task pill selected AND the composer in its task
+                # form — switching first when the chat sits in Chat
+                # mode. Anything less aborts with
+                # TaskModeUnverified; nothing is typed or posted
+                # into a Chat-Mode (or unverifiable) chat.
+                mode_check = await self.ensure_task_mode(page)
+                if not mode_check["verified"]:
+                    raise TaskModeUnverified(
+                        "task_mode: Task mode could not be "
+                        "verified as active (Task pill selection "
+                        "+ task-style composer input); nothing "
+                        "was sent", mode_check)
+                notes["task_mode"] = mode_check
             if model and strict_model:
                 # Strict model verification (P0-4): the requested
                 # model must be POSITIVELY verified as selected

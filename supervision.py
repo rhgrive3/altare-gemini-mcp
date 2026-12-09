@@ -58,6 +58,7 @@ ERROR_KINDS = (
     "disk_full",
     "network",
     "model_unverified",
+    "task_mode_unverified",
     "login_required",
     "unknown",
 )
@@ -97,6 +98,7 @@ _EXCEPTION_NAME_KINDS = {
     "LoginRequired": "login_required",
     "RegionRestricted": "region_restricted",
     "ModelUnverified": "model_unverified",
+    "TaskModeUnverified": "task_mode_unverified",
     "BrowserCapacityReached": "browser_capacity_reached",
     "ChatUnverified": "chat_unverified",
 }

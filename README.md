@@ -64,6 +64,7 @@ Every tool below takes an optional `account` label (default
 `gemini_send_prompt(chat_id|"new", text, task_mode, model="Neon", strict_model, account)`,
 `gemini_get_state(chat_id, account)`, `gemini_new_chat(account)`,
 `gemini_list_chats(account)`, `gemini_switch_chat(chat_id, account)`,
+`gemini_set_task_mode(chat_id?, account)`,
 `gemini_upload_file(chat_id, path?, content_base64?, filename?, account)`,
 `gemini_download_latest(chat_id, account)`,
 `gemini_screenshot(chat_id, account)`, `gemini_stop(chat_id, account)`,
@@ -82,7 +83,7 @@ Every tool below takes an optional `account` label (default
 `server_disk_usage()`, `server_cleanup_caches()`,
 `gemini_batch_status(targets)`, `gemini_wait_event(targets, events?, timeout_seconds)`,
 `gemini_get_delta(account, chat_id)`, `gemini_get_model(account, chat_id?)`
-(37 tools).
+(38 tools).
 
 On an existing chat, `gemini_get_state` (and `gemini_switch_chat`)
 waits for the conversation to finish rendering before reporting —
@@ -638,10 +639,24 @@ from its Task-mode agents:
   label read is patient (up to ~10s): on a cold page the span
   renders a few seconds after navigation, so an early miss
   polls instead of reporting the model unverified.
+- **Fail-closed Task mode** — `gemini_set_task_mode(chat_id?,
+  account)` switches a chat (or the fresh-chat view) to Task mode
+  WITHOUT sending: it clicks the "Task" pill in the Chat/Task
+  toggle only when Task is not already selected, then verifies
+  Task mode is active — pill verifiably selected AND the composer
+  positively in its task form (its prompt text carries the task
+  marker, or visibly changed when Task was selected; the page
+  heading is never evidence). `gemini_send_prompt` /
+  `gemini_batch_send` with `task_mode: true` run the same
+  switch+verify before typing anything and abort WITHOUT sending
+  when verification fails, with `error_kind:
+  "task_mode_unverified"` and the observed state attached —
+  a message is never posted into a Chat-Mode chat.
 - **Error taxonomy** — one `error_kind` enum across results:
   `ok, usage_limit, logged_out, browser_down, browser_crash,
   browser_capacity_reached, region_restricted, chat_unverified,
-  disk_full, network, model_unverified, login_required, unknown`.
+  disk_full, network, model_unverified, task_mode_unverified,
+  login_required, unknown`.
   `browser_capacity_reached` is the strict browser cap's refusal
   (see "Multiple Google accounts"): the cap was full and no
   running browser was evictable, so the launch did not happen —

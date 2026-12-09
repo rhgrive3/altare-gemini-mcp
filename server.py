@@ -129,6 +129,7 @@ from gemini_driver import (
     GeminiDriver,
     LoginRequired,
     ModelUnverified,
+    TaskModeUnverified,
     sanitize_account_label,
 )
 from approvals_log import ApprovalsLog
@@ -792,6 +793,44 @@ async def gemini_switch_chat(chat_id: str,
 
 
 @mcp.tool
+async def gemini_set_task_mode(chat_id: str = "new",
+                               account: str = "default") -> dict:
+    """Switch a chat to Gemini Task mode WITHOUT sending anything.
+
+    chat_id: an existing chat id in this account, or "new" (the
+    default) for the fresh-chat view. Opens the chat, clicks the
+    "Task" pill in the Chat/Task toggle under the composer ONLY
+    when Task is not already selected, and then VERIFIES Task mode
+    is active: the pill verifiably shows Task selected AND the
+    composer is positively in its task form (its prompt text
+    carries the task marker, or visibly changed when Task was
+    selected — the page heading is never used as evidence). No
+    message is typed or sent, ever.
+
+    Verified result: {account, chat_id, mode: "task",
+    task_mode: true, verified: true, how: {...}, evidence}.
+    Unverified result: verified: false with error_kind
+    "task_mode_unverified", the observed mode, and the evidence
+    (pill signatures, the composer's observed prompt text) — the
+    switch is reported as failed, never guessed as done.
+    """
+    try:
+        label = sanitize_account_label(account)
+        result = await registry.get(label).set_task_mode_for_chat(
+            chat_id)
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+    out = _with_launch_report(label, {"account": label, **result})
+    if not result.get("verified"):
+        out = {**out,
+               "error": "TaskModeUnverified",
+               "error_kind": "task_mode_unverified",
+               "detail": result.get("warning") or
+                         "Task mode could not be verified"}
+    return out
+
+
+@mcp.tool
 async def gemini_send_prompt(chat_id: str, text: str,
                              task_mode: bool = False,
                              model: str = "Neon",
@@ -801,10 +840,15 @@ async def gemini_send_prompt(chat_id: str, text: str,
 
     chat_id: an existing Gemini chat id (in THIS account), or "new"
     for a fresh chat.
-    task_mode: ask the driver to enable Gemini Task mode first. The
-               driver verifies the toggle's selection state before
-               and after clicking and reports task_mode=None (with
-               evidence) when the switch cannot be verified.
+    task_mode: enable Gemini Task mode first — FAIL-CLOSED. The
+               driver switches via the Chat/Task toggle when the
+               chat is in Chat mode and proceeds ONLY when Task
+               mode is positively verified (Task pill selected AND
+               the composer in its task form). Any failure aborts
+               WITHOUT sending: the result carries error_kind
+               "task_mode_unverified" and the verification
+               evidence. (Use gemini_set_task_mode to switch and
+               verify without sending anything.)
     model: model label to select in the picker (default "Neon";
            pass "" to leave the current selection unchanged).
     strict_model: when true and a model is requested, the send
@@ -886,6 +930,13 @@ async def gemini_send_prompt(chat_id: str, text: str,
                 "chat_id": chat_id if chat_id != "new" else None,
                 "sent": False, **_err(exc),
                 "model_verification": exc.verification}
+    except TaskModeUnverified as exc:
+        _record_send(label, chat_id, text, task_mode, model or None,
+                     error=exc)
+        return {"account": label,
+                "chat_id": chat_id if chat_id != "new" else None,
+                "sent": False, **_err(exc),
+                "task_mode_verification": exc.verification}
     except Exception as exc:  # noqa: BLE001
         _record_send(label, chat_id, text, task_mode, model or None,
                      error=exc)
@@ -1493,6 +1544,12 @@ async def _batch_send_one(index: int, item) -> dict:
     try:
         result = await registry.get(label).send_prompt(
             chat_id, text, task_mode=task_mode, model=model or None)
+    except TaskModeUnverified as exc:  # noqa: BLE001 - isolated per item
+        _record_send(label, chat_id, text, task_mode, model or None,
+                     error=exc)
+        return {"index": index, "account": label, "ok": False,
+                "sent": False, **_err(exc),
+                "task_mode_verification": exc.verification}
     except Exception as exc:  # noqa: BLE001 - isolated per item
         _record_send(label, chat_id, text, task_mode, model or None,
                      error=exc)
@@ -1528,7 +1585,11 @@ async def gemini_batch_send(items: list) -> dict:
 
     items: [{account?, chat_id ("new" or an existing id), text,
              task_mode?, model?}, ...] — account defaults to
-    "default", model to "Neon", task_mode to false. At most 25
+    "default", model to "Neon", task_mode to false. An item with
+    task_mode: true is fail-closed like gemini_send_prompt: it is
+    sent only when Task mode verifies, else that item returns
+    ok: false with error_kind "task_mode_unverified" and nothing
+    is posted to it. At most 25
     items per call (extras return per-item errors); at most 3
     sends run concurrently (RAM: each account browser costs
     ~0.5-1 GiB of 4 GiB), and sends to the same account serialise

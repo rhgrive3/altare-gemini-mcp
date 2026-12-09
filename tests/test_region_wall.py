@@ -497,7 +497,7 @@ async def server_checks():
     result = await server.browser_status()
     check("server block pid", result["server"]["pid"], os.getpid())
     check("server block headless", result["server"]["headless"], True)
-    check("server block tool_count", result["server"]["tool_count"], 37)
+    check("server block tool_count", result["server"]["tool_count"], 38)
     check("down default pages", result["pages"], [])
     check_true("accounts carry pages",
                all("pages" in entry

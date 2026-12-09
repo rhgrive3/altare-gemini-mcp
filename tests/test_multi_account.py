@@ -15,7 +15,7 @@ Unit checks (no server, no browser):
 
 TestClient smoke (in-process MCP, throwaway token, tmp profile
 dirs — no browser is ever launched):
-  - tools/list -> 37 tools, incl. accounts_overview, and the gemini
+  - tools/list -> 38 tools, incl. accounts_overview, and the gemini
     tools carry an "account" parameter
   - browser_status -> top-level default-account fields PLUS an
     "accounts" map that includes "default"
@@ -197,15 +197,17 @@ def smoke_checks(tmp):
             check(f"call {name} status", resp.status_code, 200)
             return _tool_result(_result_payload(resp))
 
-        # tools/list: 37 tools, accounts_overview present, account
+        # tools/list: 38 tools, accounts_overview present, account
         # param on the gemini tools.
         r = client.post("/mcp",
                         json={"jsonrpc": "2.0", "id": 2,
                               "method": "tools/list", "params": {}},
                         headers=headers)
         tools = _result_payload(r)["result"]["tools"]
-        check("smoke tools/list count", len(tools), 37)
+        check("smoke tools/list count", len(tools), 38)
         by_name = {t["name"]: t for t in tools}
+        check("gemini_set_task_mode present",
+              "gemini_set_task_mode" in by_name, True)
         check("gemini_get_watch present",
               "gemini_get_watch" in by_name, True)
         check("gemini_batch_status present",
