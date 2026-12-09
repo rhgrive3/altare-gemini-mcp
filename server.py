@@ -74,6 +74,21 @@ Env vars:
                IDLE browsers are closed (never one in login mode or
                with a generating chat); results report any closures
                as "closed_idle_browsers".
+  LEAN_CHROME  "1" (default) launches Chrome with lean flags
+               (renderer-process limit, process-per-site, one
+               raster thread, extra background subsystems off —
+               see gemini_driver.lean_launch_args) to cut the
+               per-browser pid/thread count in the 512-pid
+               container. "0" restores the stock launch flags.
+  BROWSER_IDLE_CLOSE_MINUTES
+               idle-reaper threshold (default 15): a running
+               browser with NO operation for this long is closed
+               when it is provably idle (no generating chat, no
+               pending approval dialog, not a watched account,
+               not the login handover) — see
+               DriverRegistry.close_idle_browsers. "0" disables
+               the reaper. Driven by the resident watcher, so
+               WATCHER=0 disables it too.
   NOVNC_DIR    noVNC static files (default /opt/novnc, baked into the image)
 
 Login handover: browser_login_start(account) puts THAT account's
@@ -291,12 +306,24 @@ session_activity = McpSessionActivity()
 # The zombie sweep hooks: periodic, plus on last-session-end —
 # orphan processes only; running browsers (and the chats being
 # watched) are never touched, so watching survives disconnects.
+# The idle-close hook rides the same triggers: the registry's
+# idle reaper closes browsers with no operation for
+# BROWSER_IDLE_CLOSE_MINUTES that are provably idle — never a
+# watched account, never the login handover.
+async def _idle_close_hook(watched_labels) -> list[str]:
+    """The watcher's idle-close pass: registry.close_idle_browsers
+    with the watch set's account labels as hard exclusions."""
+    return await registry.close_idle_browsers(
+        watched_labels=watched_labels)
+
+
 watcher = ChatWatcher(WatchStore(WATCH_FILE),
                       driver_for=registry.get,
                       state_pass=_watcher_state_pass,
                       enabled=WATCHER_ENABLED,
                       sweep_hook=registry.sweep_orphan_chromes,
-                      session_check=session_activity.dropped_to_zero)
+                      session_check=session_activity.dropped_to_zero,
+                      idle_close_hook=_idle_close_hook)
 
 
 def _err(exc: Exception) -> dict:

@@ -67,6 +67,15 @@ Behaviour:
     ORPHANED Chrome processes; running browsers — including the
     ones this watcher is watching — are never touched, so
     watching continues undisturbed after clients disconnect.
+  - Idle close: on the SAME triggers as the zombie sweep, the
+    loop runs the injected idle_close_hook (the registry's idle
+    reaper, DriverRegistry.close_idle_browsers) with the set of
+    accounts that currently have a chat in the watch set. The
+    reaper closes browsers with no operation for
+    BROWSER_IDLE_CLOSE_MINUTES that are provably idle; watched
+    accounts are passed as exclusions and are never reaped (the
+    watcher is itself using those browsers). Like the sweep, it
+    rides this loop — WATCHER=0 disables it too.
 
 Honest scope note: the watcher only watches chats this server has
 seen send/generate. A chat created entirely outside this server
@@ -232,7 +241,12 @@ class ChatWatcher:
                   the registry's orphan-Chrome sweep, run
                   periodically and when the last client session
                   ends (session_check, an optional sync callable
-                  returning True once per drop-to-zero)."""
+                  returning True once per drop-to-zero).
+      idle_close_hook
+                  optional async callable(watched_labels) ->
+                  list of closed labels: the registry's idle
+                  reaper, run on the sweep's triggers with the
+                  watch set's account labels as exclusions."""
 
     def __init__(self, store: WatchStore, driver_for, state_pass,
                  *, enabled: bool = True,
@@ -242,6 +256,7 @@ class ChatWatcher:
                  sweep_hook=None,
                  sweep_every_ticks: int = SWEEP_EVERY_TICKS,
                  session_check=None,
+                 idle_close_hook=None,
                  clock=time.time, monotonic=time.monotonic,
                  sleep=asyncio.sleep) -> None:
         self._store = store
@@ -259,6 +274,13 @@ class ChatWatcher:
         self._sweep_hook = sweep_hook
         self._sweep_every = max(1, int(sweep_every_ticks))
         self._session_check = session_check
+        # Optional idle-close wiring: idle_close_hook is an async
+        # callable(watched_labels: set[str]) -> list[str] (the
+        # registry's idle reaper); it runs on the sweep's triggers
+        # (periodic cadence + last-session-end) and receives the
+        # accounts with a chat in the watch set, which the reaper
+        # must never close.
+        self._idle_close_hook = idle_close_hook
         self._tick_count = 0
         self._clock = clock
         self._monotonic = monotonic
@@ -486,6 +508,25 @@ class ChatWatcher:
             print(f"[watcher] zombie sweep ({why}): killed "
                   f"{total} orphan process(es)", flush=True)
 
+    async def _run_idle_close(self, why: str) -> None:
+        """Run the injected idle-close hook once, with the
+        account labels that have a chat in the watch set (the
+        reaper never closes those). Never raises: a failed pass
+        is logged and the loop carries on."""
+        if self._idle_close_hook is None:
+            return
+        watched = {label for (label, _chat_id) in self._entries}
+        try:
+            closed = await self._idle_close_hook(watched)
+        except Exception as exc:  # noqa: BLE001 - keep watching
+            print(f"[watcher] idle close ({why}) failed: "
+                  f"{exc!r}", flush=True)
+            return
+        if closed:
+            print(f"[watcher] idle close ({why}): closed "
+                  f"{len(closed)} browser(s): "
+                  f"{', '.join(closed)}", flush=True)
+
     async def _run(self) -> None:
         assert self._stop is not None
         while not self._stop.is_set():
@@ -494,11 +535,13 @@ class ChatWatcher:
                 await self.poll_due()
             except Exception as exc:  # noqa: BLE001 - keep watching
                 print(f"[watcher] tick failed: {exc!r}", flush=True)
-            # Zombie sweep triggers: the last MCP client session
-            # ending (session_check consumes the transition), and
-            # the periodic cadence. Both run the SAME orphan-only
-            # sweep — running browsers are never touched, so
-            # watched chats keep being watched.
+            # Zombie sweep + idle close triggers: the last MCP
+            # client session ending (session_check consumes the
+            # transition), and the periodic cadence. The sweep
+            # only kills orphan processes; the idle close only
+            # closes provably-idle, unwatched browsers — running
+            # browsers in active use are never touched by either,
+            # so watched chats keep being watched.
             if self._session_check is not None:
                 try:
                     sessions_ended = bool(self._session_check())
@@ -508,9 +551,13 @@ class ChatWatcher:
                     sessions_ended = False
                 if sessions_ended:
                     await self._run_sweep("session-end")
+                    await self._run_idle_close("session-end")
             if self._sweep_hook is not None \
                     and self._tick_count % self._sweep_every == 0:
                 await self._run_sweep("periodic")
+            if self._idle_close_hook is not None \
+                    and self._tick_count % self._sweep_every == 0:
+                await self._run_idle_close("periodic")
             # Sleep until the nearest due time (bounded by the
             # interval, so a newly added chat is picked up within
             # one interval even mid-sleep).
