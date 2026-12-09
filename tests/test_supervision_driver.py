@@ -55,15 +55,24 @@ def check_true(name, cond, detail=""):
 CHAT_URL = "https://gemini.google.com/app/abc123def456"
 
 RUNNING_1 = {"text": "Researcher\nSearching the web for sources\n"
-                     "running", "source": "stub"}
+                     "running", "source": "panel",
+             "status_text": "running", "status_attr": None,
+             "status_icon": None, "spinner": True}
 RUNNING_2 = {"text": "Coder\nEditing server.py\nrunning",
-             "source": "stub"}
+             "source": "panel", "status_text": "running",
+             "status_attr": None, "status_icon": None,
+             "spinner": True}
 RUNNING_3 = {"text": "Reviewer\nChecking the diff\nrunning",
-             "source": "stub"}
+             "source": "panel", "status_text": "running",
+             "status_attr": None, "status_icon": None,
+             "spinner": False}
 DONE_1 = {"text": "Planner\nPlan drafted\nCompleted at 14:32",
-          "source": "stub"}
+          "source": "panel", "status_text": "Completed",
+          "status_attr": None, "status_icon": None, "spinner": False}
 DONE_2 = {"text": "Scout\nFound 3 relevant files\ndone",
-          "source": "stub"}
+          "source": "panel", "status_text": "done",
+          "status_attr": None, "status_icon": None,
+          "spinner": False}
 
 
 # -- get_state stub ---------------------------------------------------------
@@ -95,7 +104,12 @@ class StatePage:
             return {"has_password_input": False,
                     "has_otp_input": False, "containers": []}
         if js is gemini_driver._AGENTS_JS:
-            return self._agents
+            return {"panel_found": True,
+                    "panel": {"tag": "div", "class": "stub-panel",
+                              "aria_label": None},
+                    "entries": self._agents,
+                    "ready_state": "complete",
+                    "app_mounted": True}
         raise AssertionError(f"unexpected evaluate: {js!r}")
 
     def locator(self, selector):
