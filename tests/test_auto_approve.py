@@ -30,6 +30,11 @@ Unit-level, from fixtures — no real browser:
     are both clicked; AUTO_APPROVE off surfaces pending_dialog
     and clicks nothing; a blocked dialog surfaces pending_dialog
     and clicks nothing
+  - the model guard: a picker label flipped to Hydrogen is
+    switched back to Neon before the click, or the click is
+    deferred as pending "model_not_neon" when the picker cannot
+    be operated; an unreadable label does not block; the guard
+    can be disabled
   - TestClient smoke: gemini_get_approvals serves the on-disk
     log through MCP
 
@@ -59,6 +64,7 @@ from gemini_driver import (  # noqa: E402
     SEL_STOP_BUTTON,
     GeminiDriver,
     parse_auto_approve,
+    parse_auto_approve_model,
 )
 import gemini_driver  # noqa: E402
 
@@ -459,13 +465,16 @@ class FakePage:
     """Just enough Page for get_state + the approval scan:
     evaluate() dispatches on the JS constant's identity and serves
     scripted dialog facts; locator() serves the stop button and
-    the tagged approval buttons."""
+    the tagged approval buttons. model_label is what the closed
+    model picker shows (None = no label on the page)."""
 
-    def __init__(self, facts_queue=(), generating=False):
+    def __init__(self, facts_queue=(), generating=False,
+                 model_label="Neon"):
         self.url = APP_URL
         self._facts = list(facts_queue)
         self.generating = generating
         self.clicks = []
+        self.model_label = model_label
 
     async def evaluate(self, js, arg=None):
         if js is gemini_driver._DIALOGS_JS:
@@ -475,15 +484,22 @@ class FakePage:
                     "has_otp_input": False, "containers": []}
         if js is gemini_driver._RESPONSES_JS:
             return ["返信テキスト"]
+        if js is gemini_driver._MODEL_PICKER_TEXT_JS:
+            if self.model_label is None:
+                return []
+            return [{"text": self.model_label, "clickable": True,
+                     "top": 900}]
         raise AssertionError(f"unexpected evaluate: {js!r}")
 
     def locator(self, selector):
         return FakeLocator(self, selector)
 
 
-def make_driver(page, log, auto_approve=True):
+def make_driver(page, log, auto_approve=True,
+                auto_approve_model=None):
     driver = GeminiDriver(profile_dir=os.path.join(_TMP, "drv"),
                           auto_approve=auto_approve,
+                          auto_approve_model=auto_approve_model,
                           approvals_log=log)
     driver.account_label = "default"
 
@@ -565,6 +581,73 @@ async def plumbing_checks():
           "action_not_whitelisted")
     check("not whitelisted: nothing new in the log",
           len(log.list_entries(limit=0)), before)
+
+
+async def model_guard_checks():
+    """The Neon -> Hydrogen label-flip guard (field report
+    2026-12-10): approving while the picker shows Hydrogen
+    locks the chat onto Hydrogen, so the pass switches back
+    first or defers the click."""
+    log = ApprovalsLog(os.path.join(_TMP, "model-guard.json"))
+
+    check("guard model default", parse_auto_approve_model(None),
+          "Neon")
+    check("guard model empty off", parse_auto_approve_model(""),
+          "")
+    check("guard model off", parse_auto_approve_model("off"), "")
+    check("guard model explicit",
+          parse_auto_approve_model("Hydrogen"), "Hydrogen")
+
+    # Label flipped to Hydrogen; switching back works -> click.
+    page = FakePage([facts([APPROVE_CARD]), facts([])],
+                    model_label="Hydrogen")
+    driver = make_driver(page, log)
+    switched = []
+
+    async def fixing_set_model(pg, model):
+        switched.append(model)
+        pg.model_label = model
+        return {"model": model}
+
+    driver.set_model = fixing_set_model
+    state = await driver.get_state("abc123def456")
+    check("flip: switch attempted", switched, ["Neon"])
+    check("flip: click after switch", len(page.clicks), 1)
+    check("flip: approved reported",
+          len(state["auto_approved"]), 1)
+
+    # Label flipped; picker inoperable -> no click, pending
+    # carries the reason + observed label for the next poll.
+    page = FakePage([facts([APPROVE_CARD])],
+                    model_label="Hydrogen")
+    driver = make_driver(page, log)
+
+    async def stuck_set_model(pg, model):
+        return {"model": None, "warning": "picker not found"}
+
+    driver.set_model = stuck_set_model
+    state = await driver.get_state("abc123def456")
+    check("stuck flip: no click", page.clicks, [])
+    check("stuck flip: nothing approved",
+          state["auto_approved"], [])
+    check("stuck flip: pending reason",
+          state["pending_dialog"]["reason"], "model_not_neon")
+    check("stuck flip: pending label",
+          state["pending_dialog"]["model_label"], "Hydrogen")
+
+    # Label unreadable: no evidence of a flip -> click as before.
+    page = FakePage([facts([APPROVE_CARD]), facts([])],
+                    model_label=None)
+    driver = make_driver(page, log)
+    state = await driver.get_state("abc123def456")
+    check("unreadable label: click lands", len(page.clicks), 1)
+
+    # Guard disabled: Hydrogen label does not block the click.
+    page = FakePage([facts([APPROVE_CARD]), facts([])],
+                    model_label="Hydrogen")
+    driver = make_driver(page, log, auto_approve_model="")
+    state = await driver.get_state("abc123def456")
+    check("guard off: click lands", len(page.clicks), 1)
 
 
 # -- TestClient smoke: gemini_get_approvals -----------------------------------
@@ -655,6 +738,7 @@ def main():
     parse_checks()
     log_checks()
     asyncio.run(plumbing_checks())
+    asyncio.run(model_guard_checks())
     smoke_checks()
     print("all auto-approve checks passed")
 

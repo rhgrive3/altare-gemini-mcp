@@ -694,6 +694,27 @@ def parse_auto_approve(raw: str | None) -> bool:
     return str(raw).strip().lower() not in ("0", "false", "no", "off")
 
 
+def parse_auto_approve_model(raw: str | None) -> str:
+    """AUTO_APPROVE_MODEL env value -> the model label the
+    auto-approve pass requires before clicking ("" = guard off).
+
+    Field report 2026-12-10: while a Neon generation runs, the
+    model picker label sometimes flips to Hydrogen (a Gemini UI
+    bug); approving an execution dialog in that state locks the
+    chat onto Hydrogen from the next turn. So the pass checks
+    the picker label before every click and, when it names a
+    different model, switches back first — or defers the click
+    to a later pass when the picker cannot be operated. All
+    lines here run Neon, hence the default; an explicit empty /
+    0 / false / no / off / none disables the guard."""
+    if raw is None:
+        return "Neon"
+    value = str(raw).strip()
+    if value.lower() in ("", "0", "false", "no", "off", "none"):
+        return ""
+    return value
+
+
 def parse_lean_chrome(raw: str | None) -> bool:
     """LEAN_CHROME env value -> bool.
 
@@ -1856,6 +1877,7 @@ class GeminiDriver:
     def __init__(self, profile_dir: str, headless: bool = True,
                  browser_channel: str | None = None,
                  auto_approve: bool | None = None,
+                 auto_approve_model: str | None = None,
                  lean_chrome: bool | None = None,
                  approvals_log=None, pending_store=None) -> None:
         self.profile_dir = profile_dir
@@ -1943,6 +1965,13 @@ class GeminiDriver:
             auto_approve = parse_auto_approve(
                 os.environ.get("AUTO_APPROVE"))
         self.auto_approve = bool(auto_approve)
+        # Model guard for the auto-approve pass (see
+        # parse_auto_approve_model): the picker label must name
+        # this model before a click lands; "" disables the guard.
+        if auto_approve_model is None:
+            auto_approve_model = parse_auto_approve_model(
+                os.environ.get("AUTO_APPROVE_MODEL"))
+        self.auto_approve_model = auto_approve_model
         # Lean launch flags (see lean_launch_args): enabled
         # unless LEAN_CHROME opts out (a constructor argument
         # wins over the env). Read once here; _launch_once
@@ -5245,6 +5274,47 @@ class GeminiDriver:
         await asyncio.sleep(0.5)
         return record
 
+    async def _model_ok_for_approve(
+            self, page: Page) -> tuple[bool, str | None]:
+        """May the auto-approve pass click right now, model-wise?
+        Returns (may_click, observed_label).
+
+        Gemini UI bug (field report 2026-12-10): during a Neon
+        generation the picker label sometimes flips to Hydrogen,
+        and approving an execution dialog in that state locks
+        the chat onto Hydrogen from the next turn. So before
+        every auto click the closed picker's label must name
+        self.auto_approve_model (default Neon; "" disables the
+        guard):
+          - label matches -> click.
+          - label unreadable -> click: no evidence of a flip,
+            and a chronically unreadable picker must not stall
+            every approval (the pre-guard behaviour).
+          - label names another model -> try switching back via
+            set_model and re-read; click only when the label
+            then matches. When the picker cannot be operated
+            mid-dialog, defer: the caller surfaces the dialog
+            as pending (reason "model_not_neon") and the
+            watcher's next poll retries — the dialog waits,
+            the chat is never downgraded.
+        Never raises."""
+        expected = self.auto_approve_model
+        if not expected:
+            return True, None
+        try:
+            label = await self._read_selected_model_text_once(page)
+            if label is None or self._model_label_matches(
+                    label, expected):
+                return True, label
+            await self.set_model(page, expected)
+            label = await self._read_selected_model_text_once(page)
+            if label is not None and self._model_label_matches(
+                    label, expected):
+                return True, label
+            return False, label
+        except Exception:  # noqa: BLE001 - no evidence, no block
+            return True, None
+
     async def _auto_approve_pass(self, page: Page,
                                  chat_id: str) -> dict:
         """Scan the chat page for approval dialogs and act on the
@@ -5266,6 +5336,25 @@ class GeminiDriver:
                 kind = decision.get("decision")
                 if kind == "approve" and self.auto_approve \
                         and len(clicked) < MAX_AUTO_CLICKS_PER_PASS:
+                    may_click, model_label = \
+                        await self._model_ok_for_approve(page)
+                    if not may_click:
+                        # Picker names another model (the Neon ->
+                        # Hydrogen label flip) and could not be
+                        # switched back: approving now would lock
+                        # the chat onto that model. Defer to a
+                        # later pass; surface why.
+                        pending = {
+                            "reason": "model_not_neon",
+                            "model_label": model_label,
+                            "dialog_text":
+                                decision.get("dialog_text"),
+                            "button_text":
+                                decision.get("button_text"),
+                            "button_labels":
+                                decision.get("button_labels")
+                                or []}
+                        break
                     record = await self._click_approval(
                         page, chat_id, decision)
                     if record is None:

@@ -47,6 +47,13 @@ Env vars:
                no credential inputs, no payment/consent/destructive
                dialogs — those surface as pending_dialog instead).
                "0" disables clicking; detection still runs.
+  AUTO_APPROVE_MODEL model label the auto-approve pass requires
+               before clicking (default "Neon"): approving while
+               the picker shows another model (the Neon -> Hydrogen
+               label-flip bug) would lock the chat onto it, so the
+               pass switches back first or defers the click with
+               pending reason "model_not_neon". "off" disables
+               the guard.
   WATCHER      "1" (default) runs the resident chat watcher
                (watcher.py): chats observed generating are polled
                to completion in-server, independent of any client
