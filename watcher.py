@@ -81,6 +81,28 @@ Honest scope note: the watcher only watches chats this server has
 seen send/generate. A chat created entirely outside this server
 (other device, other client) is not watched until some tool call
 observes it generating here.
+
+Dialog coverage beyond the generating window (2026-12-10): a
+chat that reads "finished" can still grow an approval dialog
+afterwards — the agent resumes, or a dialog surfaces only once
+the run settles — and a finished chat used to leave the set at
+exactly that moment, so the dialog sat until a human opened the
+chat (field report 2026-12-10: the user hand-clicked a dialog on
+a chat the watcher had already dropped as finished). Two
+mechanisms close that hole:
+  - Retention: a poll that reads finished WITH an unresolved
+    dialog (result pending_dialog) keeps the chat in the set on
+    the slower sweep cadence instead of dropping it, until the
+    dialog clears or the sweep window elapses.
+  - Finished-chat sweep: every chat observed finished (by a
+    poll, or by the tool layer via note_finished) is recorded in
+    a persisted "recent" set and re-scanned every
+    SWEEP_INTERVAL_SECONDS for SWEEP_WINDOW_SECONDS. A sweep
+    that finds the chat generating again, or carrying a dialog,
+    puts it back in the watch set; a quiet finished chat simply
+    ages out. Sweeps are the same state pass under the same
+    lock/skip rules, capped per tick so they cannot starve live
+    polls of the two browser slots.
 """
 
 from __future__ import annotations
@@ -110,6 +132,17 @@ MAX_CONSECUTIVE_FAILURES = 10
 # this many ticks (a tick is at most POLL_INTERVAL_SECONDS, so
 # the default is roughly every five minutes).
 SWEEP_EVERY_TICKS = 15
+# Finished-chat sweep (dialog coverage): how often a recently
+# finished chat is re-scanned for a late approval dialog, and
+# how long after finishing it stays eligible. Two hours covers
+# the observed field case (a dialog surfacing tens of minutes
+# after a "finished" read) with room to spare, while bounding
+# the extra browser launches to a handful of chats.
+SWEEP_INTERVAL_SECONDS = 300.0
+SWEEP_WINDOW_SECONDS = 2 * 3600.0
+# Most finished-chat rescans per tick, so a burst of finishes
+# cannot monopolise the browser cap ahead of live polls.
+SWEEP_MAX_PER_TICK = 2
 
 # Error kinds that mean "the browser could not launch this
 # tick" — a full container (strict cap refusal) or a crashed /
@@ -161,26 +194,34 @@ class WatchStore:
 
     Shape: {"version": 1, "chats": {"<account>": {"<chat_id>":
     {"since": epoch, "last_state": str|None, "polls": int,
-    "failures": int}}}}. Same robustness rules as the jobs ledger:
-    atomic-ish writes (temp file + os.replace), corruption loads
-    as empty, and a failed save is swallowed (printed) — the store
-    is a record, never a reason to fail a poll."""
+    "failures": int}}}, "recent": {"<account>": {"<chat_id>":
+    {"finished_at": epoch}}}}. "recent" is the finished-chat
+    sweep set; files written before it existed simply load it as
+    empty. Same robustness rules as the jobs ledger: atomic-ish
+    writes (temp file + os.replace), corruption loads as empty,
+    and a failed save is swallowed (printed) — the store is a
+    record, never a reason to fail a poll."""
 
     def __init__(self, path: str) -> None:
         self.path = path
         self._lock = threading.Lock()
 
-    def load(self) -> dict:
-        """The persisted watch set as {account: {chat_id: entry}}.
-        ANY problem (missing file, bad JSON, wrong shape) yields
-        an empty set. Never raises."""
+    def _read_file(self) -> dict:
+        """The raw persisted payload, or {} on ANY problem
+        (missing file, bad JSON, wrong shape). Never raises."""
         try:
             with open(self.path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
         except Exception:  # noqa: BLE001 - corruption-tolerant
             return {}
-        if not isinstance(data, dict) \
-                or not isinstance(data.get("chats"), dict):
+        return data if isinstance(data, dict) else {}
+
+    def load(self) -> dict:
+        """The persisted watch set as {account: {chat_id: entry}}.
+        ANY problem (missing file, bad JSON, wrong shape) yields
+        an empty set. Never raises."""
+        data = self._read_file()
+        if not isinstance(data.get("chats"), dict):
             return {}
         out: dict = {}
         for label, chats in data["chats"].items():
@@ -200,9 +241,34 @@ class WatchStore:
                 out[str(label)] = bucket
         return out
 
-    def save(self, chats: dict) -> None:
+    def load_recent(self) -> dict:
+        """The persisted finished-chat sweep set as
+        {account: {chat_id: {"finished_at": epoch}}}. Same
+        corruption tolerance as load(); a file without the key
+        (written by an older build) yields an empty set."""
+        data = self._read_file()
+        if not isinstance(data.get("recent"), dict):
+            return {}
+        out: dict = {}
+        for label, chats in data["recent"].items():
+            if not isinstance(chats, dict):
+                continue
+            bucket = {}
+            for chat_id, entry in chats.items():
+                if not isinstance(entry, dict):
+                    continue
+                bucket[str(chat_id)] = {
+                    "finished_at": float(entry.get("finished_at")
+                                         or 0.0),
+                }
+            if bucket:
+                out[str(label)] = bucket
+        return out
+
+    def save(self, chats: dict, recent: dict | None = None) -> None:
         """Persist {account: {chat_id: entry}} (only the durable
-        fields are written). Best-effort: never raises."""
+        fields are written), plus the sweep set when given.
+        Best-effort: never raises."""
         try:
             directory = os.path.dirname(self.path) or "."
             os.makedirs(directory, exist_ok=True)
@@ -216,6 +282,15 @@ class WatchStore:
                         "failures": entry.get("failures", 0),
                     }
                     for chat_id, entry in bucket.items()}
+            if recent is not None:
+                payload["recent"] = {
+                    label: {
+                        chat_id: {
+                            "finished_at": entry.get(
+                                "finished_at", 0.0),
+                        }
+                        for chat_id, entry in bucket.items()}
+                    for label, bucket in recent.items()}
             tmp = f"{self.path}.tmp-{os.getpid()}"
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(payload, fh, ensure_ascii=False)
@@ -255,6 +330,9 @@ class ChatWatcher:
                  max_failures: int = MAX_CONSECUTIVE_FAILURES,
                  sweep_hook=None,
                  sweep_every_ticks: int = SWEEP_EVERY_TICKS,
+                 sweep_interval: float = SWEEP_INTERVAL_SECONDS,
+                 sweep_window: float = SWEEP_WINDOW_SECONDS,
+                 sweep_max_per_tick: int = SWEEP_MAX_PER_TICK,
                  session_check=None,
                  idle_close_hook=None,
                  clock=time.time, monotonic=time.monotonic,
@@ -281,6 +359,12 @@ class ChatWatcher:
         # accounts with a chat in the watch set, which the reaper
         # must never close.
         self._idle_close_hook = idle_close_hook
+        # Finished-chat sweep settings (dialog coverage): how
+        # often a finished chat is re-scanned, how long it stays
+        # eligible, and how many rescans one tick may run.
+        self.sweep_interval = float(sweep_interval)
+        self.sweep_window = float(sweep_window)
+        self.sweep_max_per_tick = max(1, int(sweep_max_per_tick))
         self._tick_count = 0
         self._clock = clock
         self._monotonic = monotonic
@@ -288,6 +372,12 @@ class ChatWatcher:
         # (account, chat_id) -> entry dict (durable fields plus
         # the in-memory-only "next_due" monotonic timestamp).
         self._entries: dict[tuple[str, str], dict] = {}
+        # Finished-chat sweep set: (account, chat_id) ->
+        # {"finished_at": epoch, "next_due": monotonic}. A chat
+        # lives here from its finished observation until the
+        # sweep window elapses or a rescan finds it generating
+        # or carrying a dialog (then it re-enters _entries).
+        self._recent: dict[tuple[str, str], dict] = {}
         self._task: asyncio.Task | None = None
         self._stop: asyncio.Event | None = None
 
@@ -305,16 +395,22 @@ class ChatWatcher:
         chats: dict = {}
         for (label, chat_id), entry in self._entries.items():
             chats.setdefault(label, {})[chat_id] = entry
-        self._store.save(chats)
+        recent: dict = {}
+        for (label, chat_id), entry in self._recent.items():
+            recent.setdefault(label, {})[chat_id] = entry
+        self._store.save(chats, recent)
 
     def add(self, label: str, chat_id: str | None,
             state: str = "generating") -> None:
         """Enter (or refresh) a chat in the watch set. Called by
         the tool layer whenever a send or a state observation sees
-        the chat generating. A no-op when disabled or chat-less."""
+        the chat generating. A no-op when disabled or chat-less.
+        Entering the watch set leaves the finished-chat sweep
+        set: the faster poll cadence takes over coverage."""
         if not self.enabled or not chat_id:
             return
         key = (label, chat_id)
+        self._recent.pop(key, None)
         entry = self._entries.get(key)
         if entry is None:
             self._entries[key] = {
@@ -336,6 +432,33 @@ class ChatWatcher:
             return
         if self._entries.pop((label, chat_id), None) is not None:
             self._persist()
+
+    def note_finished(self, label: str, chat_id: str | None) -> None:
+        """Record a chat as finished for the dialog-coverage
+        sweep: it will be re-scanned every sweep_interval until
+        the sweep window elapses. Called by poll_entry when a
+        watched chat finishes, and by the tool layer when a
+        client observation sees a chat finished (so chats that
+        were never watched still get swept). A chat currently in
+        the watch set is not recorded — its polls cover it. A
+        repeat call refreshes the window."""
+        if not self.enabled or not chat_id:
+            return
+        key = (label, chat_id)
+        if key in self._entries:
+            return
+        entry = self._recent.get(key)
+        if entry is None:
+            self._recent[key] = {
+                "finished_at": self._clock(),
+                "next_due": self._monotonic()
+                + self._stagger_offset(label, chat_id)
+                * (self.sweep_interval / self.interval
+                   if self.interval > 0 else 1.0),
+            }
+        else:
+            entry["finished_at"] = self._clock()
+        self._persist()
 
     def __contains__(self, key: tuple[str, str]) -> bool:
         return key in self._entries
@@ -387,16 +510,40 @@ class ChatWatcher:
         state = (result or {}).get("state")
         entry["polls"] = entry.get("polls", 0) + 1
         if state == "finished":
+            if (result or {}).get("pending_dialog") is not None:
+                # Finished WITH an unresolved dialog: the dialog
+                # is exactly what the polls exist to catch, so
+                # the chat stays in the set — on the slower sweep
+                # cadence, since a dialog the auto-approve pass
+                # just declined will not change by the second —
+                # until it clears or the sweep window elapses.
+                since = entry.get("dialog_since")
+                if since is None:
+                    entry["dialog_since"] = since = self._clock()
+                if self._clock() - since <= self.sweep_window:
+                    entry["last_state"] = "finished"
+                    entry["failures"] = 0
+                    entry["next_due"] = self._monotonic() \
+                        + self.sweep_interval
+                    self._persist()
+                    print(f"[watcher] finished with dialog "
+                          f"{label}/{chat_id} — retained for "
+                          f"rescans", flush=True)
+                    return "finished_dialog"
             # Completion is already in the jobs ledger — the state
-            # pass records it. The chat leaves the set.
+            # pass records it. The chat leaves the set and enters
+            # the finished-chat sweep, which keeps re-scanning it
+            # for a late dialog until the window elapses.
             self._entries.pop(key, None)
             self._persist()
+            self.note_finished(label, chat_id)
             print(f"[watcher] finished {label}/{chat_id} "
                   f"(polls={entry['polls']})", flush=True)
             return "finished"
         if state == "generating":
             entry["last_state"] = "generating"
             entry["failures"] = 0
+            entry.pop("dialog_since", None)
             entry["next_due"] = self._monotonic() + self.interval
             self._persist()
             return "generating"
@@ -424,6 +571,9 @@ class ChatWatcher:
         if entry["failures"] >= self.max_failures:
             self._entries.pop(key, None)
             self._persist()
+            # A dropped chat may still surface a dialog later;
+            # the finished-chat sweep keeps an eye on it.
+            self.note_finished(key[0], key[1])
             print(f"[watcher] dropping {key[0]}/{key[1]} after "
                   f"{entry['failures']} consecutive failures "
                   f"({why})", flush=True)
@@ -447,6 +597,106 @@ class ChatWatcher:
             outcomes.append({"account": label, "chat_id": chat_id,
                              "outcome": outcome})
         return outcomes
+
+    # -- finished-chat sweep (dialog coverage) --------------------------
+
+    async def sweep_due(self) -> list[dict]:
+        """Re-scan due recently-finished chats, oldest first,
+        capped at sweep_max_per_tick so the browser slots stay
+        available for live work. Returns one {account, chat_id,
+        outcome} per rescan."""
+        now = self._monotonic()
+        due = sorted(
+            (key for key, entry in self._recent.items()
+             if entry.get("next_due", 0.0) <= now),
+            key=lambda k: self._recent[k].get("finished_at", 0.0))
+        outcomes: list[dict] = []
+        for index, (label, chat_id) in enumerate(
+                due[:self.sweep_max_per_tick]):
+            if index > 0 and self.stagger > 0:
+                await self._sleep(self.stagger)
+            outcome = await self._sweep_entry(label, chat_id)
+            outcomes.append({"account": label, "chat_id": chat_id,
+                             "outcome": outcome})
+        return outcomes
+
+    async def _sweep_entry(self, label: str, chat_id: str) -> str:
+        """One rescan of one finished chat. Same guards and skip
+        rules as a poll (login handover untouched, busy driver
+        skipped, launch/capacity/region problems reschedule
+        without penalty). Outcomes: "generating" / "dialog"
+        (chat re-entered the watch set), "still_finished",
+        "expired" (window elapsed, tracking ended), "failed",
+        "skipped_busy" / "skipped_login" / "skipped_*",
+        "not_tracked". Never raises."""
+        key = (label, chat_id)
+        entry = self._recent.get(key)
+        if entry is None:
+            return "not_tracked"
+
+        def reschedule(outcome: str) -> str:
+            entry["next_due"] = self._monotonic() \
+                + self.sweep_interval
+            return outcome
+
+        try:
+            driver = self._driver_for(label)
+        except Exception:  # noqa: BLE001 - rescan again later
+            return reschedule("failed")
+        if getattr(driver, "in_login_mode", False):
+            return reschedule("skipped_login")
+        lock = driver.operation_lock
+        if lock.locked():
+            return reschedule("skipped_busy")
+        try:
+            hold = getattr(driver, "hold_operation_lock", None)
+            if callable(hold):
+                async with hold():
+                    result = await self._state_pass(label, chat_id)
+            else:
+                async with lock:
+                    result = await self._state_pass(label, chat_id)
+        except Exception as exc:  # noqa: BLE001 - rescan again later
+            skip = _launch_skip_reason(exc=exc)
+            if skip is not None:
+                return reschedule(f"skipped_{skip}")
+            return reschedule("failed")
+        if (result or {}).get("pending_dialog") is not None:
+            # A late dialog: back into the watch set, where the
+            # retention rule keeps it covered until it clears.
+            self._recent.pop(key, None)
+            self.add(label, chat_id, state="finished")
+            watch_entry = self._entries.get(key)
+            if watch_entry is not None:
+                watch_entry["dialog_since"] = self._clock()
+                watch_entry["next_due"] = self._monotonic() \
+                    + self.sweep_interval
+                self._persist()
+            print(f"[watcher] sweep found dialog on finished "
+                  f"{label}/{chat_id} — re-watching", flush=True)
+            return "dialog"
+        state = (result or {}).get("state")
+        if state == "generating":
+            self._recent.pop(key, None)
+            self.add(label, chat_id)
+            print(f"[watcher] sweep found {label}/{chat_id} "
+                  f"generating again — re-watching", flush=True)
+            return "generating"
+        skip = _launch_skip_reason(
+            error_kind=(result or {}).get("error_kind"))
+        if skip is not None:
+            return reschedule(f"skipped_{skip}")
+        if state == "finished":
+            if self._clock() - entry.get("finished_at", 0.0) \
+                    > self.sweep_window:
+                self._recent.pop(key, None)
+                self._persist()
+                print(f"[watcher] sweep window elapsed for "
+                      f"{label}/{chat_id} — coverage ended",
+                      flush=True)
+                return "expired"
+            return reschedule("still_finished")
+        return reschedule("failed")
 
     # -- lifecycle ------------------------------------------------------
 
@@ -477,10 +727,34 @@ class ChatWatcher:
                     "next_due": now + index * self.stagger,
                 }
                 index += 1
+        # Resume the finished-chat sweep set the same way,
+        # dropping entries whose window already elapsed while
+        # the server was down.
+        try:
+            persisted_recent = self._store.load_recent()
+        except Exception as exc:  # noqa: BLE001 - same tolerance
+            print(f"[watcher] recent load failed: {exc!r}",
+                  flush=True)
+            persisted_recent = {}
+        cutoff = self._clock() - self.sweep_window
+        for label, bucket in persisted_recent.items():
+            for chat_id, saved in bucket.items():
+                key = (label, chat_id)
+                if key in self._entries or key in self._recent:
+                    continue
+                finished_at = saved.get("finished_at") or 0.0
+                if finished_at < cutoff:
+                    continue
+                self._recent[key] = {
+                    "finished_at": finished_at,
+                    "next_due": now + index * self.stagger,
+                }
+                index += 1
         self._stop = asyncio.Event()
         self._task = asyncio.ensure_future(self._run())
         print(f"[watcher] started (interval={self.interval}s, "
-              f"watching {len(self._entries)} chat(s))", flush=True)
+              f"watching {len(self._entries)} chat(s), "
+              f"sweeping {len(self._recent)} finished)", flush=True)
         return True
 
     async def stop(self) -> None:
@@ -543,6 +817,7 @@ class ChatWatcher:
             self._tick_count += 1
             try:
                 await self.poll_due()
+                await self.sweep_due()
             except Exception as exc:  # noqa: BLE001 - keep watching
                 print(f"[watcher] tick failed: {exc!r}", flush=True)
             # Zombie sweep + idle close triggers: the last MCP
@@ -586,7 +861,8 @@ class ChatWatcher:
 
     def status(self) -> dict:
         """gemini_get_watch payload: enabled/running, the poll
-        interval, and the current watch set (oldest first)."""
+        interval, the current watch set (oldest first), and the
+        finished-chat sweep set (oldest finish first)."""
         chats = [
             {"account": label, "chat_id": chat_id,
              "watching_since": entry.get("since"),
@@ -596,7 +872,15 @@ class ChatWatcher:
                 self._entries.items(),
                 key=lambda kv: kv[1].get("since", 0.0))
         ]
+        recent = [
+            {"account": label, "chat_id": chat_id,
+             "finished_at": entry.get("finished_at")}
+            for (label, chat_id), entry in sorted(
+                self._recent.items(),
+                key=lambda kv: kv[1].get("finished_at", 0.0))
+        ]
         return {"enabled": self.enabled,
                 "running": self.running,
                 "poll_interval_seconds": self.interval,
-                "chats": chats}
+                "chats": chats,
+                "recently_finished": recent}

@@ -370,13 +370,16 @@ def _notify_watcher(label: str, chat_id: str | None,
                     state) -> None:
     """Feed one send/state observation to the resident watcher:
     "generating" enters the chat into the watch set, "finished"
-    takes it out. Best-effort — the watcher never fails the
-    operation it observes."""
+    takes it out — and records it in the finished-chat sweep set,
+    so late approval dialogs keep being re-scanned for the sweep
+    window even on chats no poll was watching. Best-effort — the
+    watcher never fails the operation it observes."""
     try:
         if state == "generating":
             watcher.add(label, chat_id)
         elif state == "finished":
             watcher.remove(label, chat_id)
+            watcher.note_finished(label, chat_id)
     except Exception:  # noqa: BLE001
         pass
 
@@ -1266,15 +1269,20 @@ async def gemini_approve(approval_id: str) -> dict:
 async def gemini_get_watch() -> dict:
     """Report the resident chat watcher (watcher.py): {enabled,
     running, poll_interval_seconds, chats: [{account, chat_id,
-    watching_since, last_state, polls}]}.
+    watching_since, last_state, polls}], recently_finished:
+    [{account, chat_id, finished_at}]}.
 
     The watcher is a background task inside this server: every
     chat observed generating (by gemini_send_prompt /
     gemini_get_state) is polled with the same state pass
     gemini_get_state runs — auto-approve included — until it
-    finishes, independent of any client polling. The watch set
-    persists across restarts (WATCH_FILE). Enabled unless
-    WATCHER=0. This tool only reports; it starts/stops nothing."""
+    finishes, independent of any client polling. Finished chats
+    move to the recently_finished sweep set and keep being
+    re-scanned for late approval dialogs until the sweep window
+    (2h) elapses; a chat that finishes WITH a dialog open stays
+    in the watch set instead. Both sets persist across restarts
+    (WATCH_FILE). Enabled unless WATCHER=0. This tool only
+    reports; it starts/stops nothing."""
     try:
         return watcher.status()
     except Exception as exc:  # noqa: BLE001

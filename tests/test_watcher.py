@@ -340,6 +340,114 @@ async def loop_checks():
     print("all watcher loop checks passed")
 
 
+async def sweep_checks():
+    # Dialog coverage (2026-12-10): finished chats keep being
+    # re-scanned, and a finished read WITH a dialog retains the
+    # chat in the watch set.
+    store = os.path.join(_TMP, "sweep.json")
+    ledger = JobsLedger(os.path.join(_TMP, "sweep-jobs.json"))
+    dialog = {"reason": "action_not_whitelisted", "text": "許可?"}
+    drivers = {"default": FakeDriver([
+        {"state": "finished", "latest_reply": "done"},       # poll
+        {"state": "finished"},                               # sweep 1
+        {"state": "finished", "pending_dialog": dialog},     # sweep 2
+        {"state": "finished", "pending_dialog": dialog},     # retained poll
+        {"state": "finished"},                               # dialog cleared
+    ])}
+    watcher = make_watcher(drivers, ledger, store,
+                           sweep_interval=0.2, sweep_window=3600.0)
+    watcher.add("default", "chatS")
+
+    force_due(watcher)
+    outcomes = await watcher.poll_due()
+    check("sweep: finish outcome", outcomes[0]["outcome"], "finished")
+    check_true("sweep: left watch set",
+               ("default", "chatS") not in watcher)
+    recent = watcher.status()["recently_finished"]
+    check("sweep: recorded recent", len(recent), 1)
+    check("sweep: recent chat", recent[0]["chat_id"], "chatS")
+
+    def force_sweep_due():
+        for entry in watcher._recent.values():
+            entry["next_due"] = 0.0
+
+    force_sweep_due()
+    outcomes = await watcher.sweep_due()
+    check("sweep: quiet outcome", outcomes[0]["outcome"],
+          "still_finished")
+    check("sweep: still tracked",
+          len(watcher.status()["recently_finished"]), 1)
+
+    force_sweep_due()
+    outcomes = await watcher.sweep_due()
+    check("sweep: dialog outcome", outcomes[0]["outcome"], "dialog")
+    check_true("sweep: dialog re-watched",
+               ("default", "chatS") in watcher)
+    check("sweep: recent drained",
+          watcher.status()["recently_finished"], [])
+
+    # Retained: polls keep the chat while the dialog persists,
+    # then a clean finished read releases it back to the sweep.
+    force_due(watcher)
+    outcomes = await watcher.poll_due()
+    check("sweep: retained outcome", outcomes[0]["outcome"],
+          "finished_dialog")
+    check_true("sweep: retained in set",
+               ("default", "chatS") in watcher)
+    force_due(watcher)
+    outcomes = await watcher.poll_due()
+    check("sweep: released outcome", outcomes[0]["outcome"],
+          "finished")
+    check_true("sweep: released from set",
+               ("default", "chatS") not in watcher)
+    check("sweep: back in recent",
+          len(watcher.status()["recently_finished"]), 1)
+
+    # Window expiry ends coverage.
+    watcher._recent[("default", "chatS")]["finished_at"] = \
+        time.time() - 7200.0
+    drivers["default"] = FakeDriver([{"state": "finished"}])
+    watcher._driver_for = lambda label: drivers[label]
+    force_sweep_due()
+    outcomes = await watcher.sweep_due()
+    check("sweep: expired outcome", outcomes[0]["outcome"], "expired")
+    check("sweep: expired drained",
+          watcher.status()["recently_finished"], [])
+
+    # A finished chat nobody watched still gets swept, and a
+    # generating rescan re-enters the watch set.
+    drivers2 = {"default": FakeDriver([{"state": "generating"}])}
+    watcher2 = make_watcher(drivers2, ledger, store,
+                            sweep_interval=0.2, sweep_window=3600.0)
+    watcher2.note_finished("default", "chatN")
+    check("sweep: noted recent",
+          len(watcher2.status()["recently_finished"]), 1)
+    for entry in watcher2._recent.values():
+        entry["next_due"] = 0.0
+    outcomes = await watcher2.sweep_due()
+    check("sweep: revived outcome", outcomes[0]["outcome"],
+          "generating")
+    check_true("sweep: revived watched",
+               ("default", "chatN") in watcher2)
+    check("sweep: revived recent drained",
+          watcher2.status()["recently_finished"], [])
+
+    # The sweep set persists across a restart.
+    watcher2.note_finished("default", "chatP")
+    watcher3 = make_watcher(drivers2, ledger, store,
+                            sweep_interval=0.2, sweep_window=3600.0)
+    check("sweep: restart loads recent",
+          await watcher3.start(), True)
+    try:
+        check("sweep: recent survived restart",
+              [c["chat_id"] for c in
+               watcher3.status()["recently_finished"]],
+              ["chatP"])
+    finally:
+        await watcher3.stop()
+    print("all watcher sweep checks passed")
+
+
 def main():
     env_checks()
     asyncio.run(lifecycle_checks())
@@ -350,6 +458,7 @@ def main():
     asyncio.run(persistence_checks())
     asyncio.run(disabled_checks())
     asyncio.run(loop_checks())
+    asyncio.run(sweep_checks())
     print("all watcher suites passed")
 
 
