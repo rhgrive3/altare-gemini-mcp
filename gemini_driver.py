@@ -131,15 +131,25 @@ SEL_ACCOUNT_AVATAR = (
 # reports structured facts; _interpret_chip_facts() decides. A
 # logged-out page puts a "Sign in" button in the same region instead
 # (already caught by SIGN_IN_SELECTORS before this runs).
-# File upload: the "+" / attach button and the hidden file input. UNVERIFIED
-SEL_ATTACH_BUTTON = 'button[aria-label*="Upload"], button[aria-label*="Attach"]'
+# File upload/download controls. CALIBRATED against the live UI
+# 2026-12-11 (Japanese UI; English equivalents kept for other
+# locales): the composer's "+" attach button is
+# button[aria-label="アップロードとツール"] ("Upload and tools");
+# clicking it opens a menu whose upload entry is a menuitem
+# "ファイルをアップロード" (desktop) or a "ファイル" button in a
+# bottom sheet (narrow layout); no <input type="file"> is in the
+# accessibility tree before that. Generated files surface as a
+# file card (button "<name>を開く", no download control) or an
+# embedded preview whose header carries a button "エクスポート"
+# (Export, haspopup) — the download item lives in that menu
+# (its exact label was not yet confirmed when this was written,
+# so download_latest reports the menu items it saw on failure).
+ATTACH_BUTTON_LABELS = ("アップロードとツール", "Upload and tools")
+UPLOAD_MENU_LABELS = ("ファイルをアップロード", "Upload files")
+UPLOAD_SHEET_LABELS = ("ファイル", "Files")
+EXPORT_BUTTON_LABELS = ("エクスポート", "Export")
+DOWNLOAD_LABELS = ("ダウンロード", "Download")
 SEL_FILE_INPUT = 'input[type="file"]'
-# Download controls inside a response (generated files / images offer
-# one). English + Japanese labels. UNVERIFIED against the live DOM.
-SEL_DOWNLOAD_BUTTON = (
-    'button[aria-label*="Download"], a[aria-label*="Download"], '
-    'button[aria-label*="ダウンロード"], a[aria-label*="ダウンロード"]'
-)
 # Visible-text markers of Gemini's usage-limit state, matched
 # case-insensitively against the page's innerText (Japanese markers
 # are unaffected by lowercasing). Deliberately specific phrases —
@@ -5601,25 +5611,93 @@ class GeminiDriver:
         return {"chat_id": chat_id, "stopped": True}
 
     @_crash_guarded
+    async def _first_visible_by_role(self, page: Page, role: str,
+                                     labels, exact: bool = True):
+        """First visible element with this role and any of these
+        accessible names, or None. Short waits only — the caller
+        decides what absence means."""
+        for label in labels:
+            loc = page.get_by_role(role, name=label, exact=exact)
+            try:
+                if await loc.count() and \
+                        await loc.first.is_visible():
+                    return loc.first
+            except Exception:  # noqa: BLE001 - try next label
+                continue
+        return None
+
+    async def _attachment_chip_seen(self, page: Page,
+                                    filename: str) -> bool:
+        """Did the composer take the file? The attached file
+        shows as a chip carrying its name; poll briefly for it
+        (upload of a large file can lag the chooser returning)."""
+        stem = os.path.splitext(filename)[0]
+        for _ in range(10):
+            try:
+                if await page.get_by_text(
+                        stem, exact=False).count():
+                    return True
+            except Exception:  # noqa: BLE001 - keep polling
+                pass
+            await asyncio.sleep(0.5)
+        return False
+
     async def upload_file(self, chat_id: str, path: str) -> dict:
+        """Attach a local file to the chat's composer.
+
+        Calibrated flow (2026-12-11): a file input may already
+        be in the DOM (set it directly); otherwise click the
+        composer's "+" (アップロードとツール / Upload and tools),
+        then the menu's upload entry (menuitem
+        ファイルをアップロード / Upload files on desktop, the
+        ファイル / Files button in the narrow bottom sheet) under
+        expect_file_chooser. The result says whether the
+        attachment chip was actually seen — never a fake success."""
         if not os.path.isfile(path):
             raise FileNotFoundError(path)
         page = await self._page_for(chat_id)
         await self._require_login(page)
-        file_input = page.locator(SEL_FILE_INPUT)  # UNVERIFIED
+        name = os.path.basename(path)
+        file_input = page.locator(SEL_FILE_INPUT)
         if await file_input.count() > 0:
             await file_input.first.set_input_files(path)
-            return {"chat_id": chat_id, "uploaded": os.path.basename(path)}
-        attach = page.locator(SEL_ATTACH_BUTTON)  # UNVERIFIED
-        if await attach.count() == 0:
+            return {"chat_id": chat_id, "uploaded": name,
+                    "attached_verified":
+                        await self._attachment_chip_seen(page, name)}
+        attach = await self._first_visible_by_role(
+            page, "button", ATTACH_BUTTON_LABELS)
+        if attach is None:
             return {"chat_id": chat_id, "uploaded": None,
-                    "warning": "No file input or attach button found "
-                               "(UNVERIFIED selectors)."}
+                    "warning": "No file input and no attach button "
+                               "(アップロードとツール) found on "
+                               "the composer."}
+        await attach.click()
+        entry = None
+        for _ in range(10):  # menu/sheet animation
+            entry = await self._first_visible_by_role(
+                page, "menuitem", UPLOAD_MENU_LABELS, exact=False)
+            if entry is None:
+                entry = await self._first_visible_by_role(
+                    page, "button", UPLOAD_SHEET_LABELS)
+            if entry is not None:
+                break
+            await asyncio.sleep(0.3)
+        if entry is None:
+            try:
+                await page.keyboard.press("Escape")
+            except Exception:  # noqa: BLE001 - best effort
+                pass
+            return {"chat_id": chat_id, "uploaded": None,
+                    "warning": "Attach menu opened but no upload "
+                               "entry (ファイルをアップロード / "
+                               "ファイル) appeared."}
         async with page.expect_file_chooser() as fc_info:
-            await attach.first.click()
+            await entry.click()
         chooser = await fc_info.value
         await chooser.set_files(path)
-        return {"chat_id": chat_id, "uploaded": os.path.basename(path)}
+        return {"chat_id": chat_id, "uploaded": name,
+                "attached_verified":
+                    await self._attachment_chip_seen(page, name)}
 
     @_crash_guarded
     async def screenshot(self, chat_id: str) -> bytes:
@@ -5629,59 +5707,127 @@ class GeminiDriver:
     @_crash_guarded
     async def download_latest(self, chat_id: str,
                               dest_dir: str) -> dict:
-        """Download the latest reply's downloadable artifact, for real.
+        """Download the latest generated file, for real.
 
-        Finds a download control inside the LATEST response container
-        (same container preference as get_state's extraction), clicks
-        it under page.expect_download(), and saves the file into
-        dest_dir. Returns {downloaded: True, filename, size, path},
-        or {downloaded: False, note} when the reply offers nothing
-        downloadable or the click starts no download — never a fake
-        success. Selectors UNVERIFIED against the live DOM."""
+        Calibrated shapes (2026-12-11): a generated file shows
+        as an embedded preview whose header has an エクスポート
+        (Export) button — the download item is inside that menu
+        — or as a file card whose only control is 開く (Open),
+        which opens the preview. Some replies may also carry a
+        direct download control. This tries, in order: the last
+        Export button's menu, a direct download control, then
+        opening the last file card and retrying Export. Returns
+        {downloaded: True, filename, size, path}, or
+        {downloaded: False, note} — the note names what was
+        actually seen (including the Export menu's items when
+        none of them downloads), never a fake success."""
         page = await self._page_for(chat_id)
-        container = None
-        for selector in ("model-response", ".model-response-text",
-                         "message-content"):
-            loc = page.locator(selector)
-            if await loc.count() > 0:
-                container = loc.last
-                break
-        if container is None:
-            return {"downloaded": False,
-                    "note": "no response container found on this chat "
-                            "page (nothing to download)"}
-        buttons = container.locator(SEL_DOWNLOAD_BUTTON)
-        if await buttons.count() == 0:
-            return {"downloaded": False,
-                    "note": "the latest reply has no download control "
-                            "(UNVERIFIED selectors — the reply may "
-                            "simply offer nothing downloadable)"}
         os.makedirs(dest_dir, exist_ok=True)
-        try:
-            async with page.expect_download(timeout=30_000) as dl_info:
-                await buttons.first.click()
-            download = await dl_info.value
-            failure = await download.failure()
-            if failure is not None:
+
+        async def save_via(click) -> dict:
+            try:
+                async with page.expect_download(
+                        timeout=30_000) as dl_info:
+                    await click()
+                download = await dl_info.value
+                failure = await download.failure()
+                if failure is not None:
+                    return {"downloaded": False,
+                            "note": "download started but "
+                                    f"failed: {failure}"}
+                suggested = download.suggested_filename \
+                    or "download.bin"
+                name = os.path.basename(
+                    suggested.replace("\\", "/")) \
+                    or "download.bin"
+                dest = os.path.join(dest_dir, name)
+                await download.save_as(dest)
+            except Exception as exc:  # noqa: BLE001 - reported
+                if is_page_crash_error(exc):
+                    # The note-return contract swallows the
+                    # raise, so the crash guard cannot see it —
+                    # invalidate explicitly, or the corpse stays
+                    # "up".
+                    await self._invalidate_after_crash(exc)
                 return {"downloaded": False,
-                        "note": f"download started but failed: "
-                                f"{failure}"}
-            suggested = download.suggested_filename or "download.bin"
-            name = os.path.basename(suggested.replace("\\", "/")) \
-                or "download.bin"
-            dest = os.path.join(dest_dir, name)
-            await download.save_as(dest)
-        except Exception as exc:  # noqa: BLE001 - reported, not hidden
-            if is_page_crash_error(exc):
-                # The note-return contract swallows the raise,
-                # so the crash guard cannot see it — invalidate
-                # explicitly, or the corpse stays "up".
-                await self._invalidate_after_crash(exc)
+                        "note": "download control clicked but no "
+                                f"download completed: {exc!r}"}
+            return {"downloaded": True, "filename": name,
+                    "size": os.path.getsize(dest), "path": dest}
+
+        async def via_export() -> dict | None:
+            """Last Export button -> its menu's download item.
+            None when no Export button exists at all."""
+            export = None
+            for label in EXPORT_BUTTON_LABELS:
+                loc = page.get_by_role("button", name=label,
+                                       exact=True)
+                try:
+                    if await loc.count():
+                        export = loc.last
+                        break
+                except Exception:  # noqa: BLE001 - next label
+                    continue
+            if export is None:
+                return None
+            await export.click()
+            item = None
+            for _ in range(10):  # menu animation
+                for role in ("menuitem", "button", "link"):
+                    item = await self._first_visible_by_role(
+                        page, role, DOWNLOAD_LABELS, exact=False)
+                    if item is not None:
+                        break
+                if item is not None:
+                    break
+                await asyncio.sleep(0.3)
+            if item is None:
+                seen = []
+                try:
+                    seen = await page.get_by_role(
+                        "menuitem").all_inner_texts()
+                except Exception:  # noqa: BLE001 - note only
+                    pass
+                try:
+                    await page.keyboard.press("Escape")
+                except Exception:  # noqa: BLE001 - best effort
+                    pass
+                return {"downloaded": False,
+                        "note": "Export menu opened but no "
+                                "download item in it; menu items "
+                                f"seen: {seen!r}"}
+            return await save_via(item.click)
+
+        result = await via_export()
+        if result is not None:
+            return result
+
+        direct = page.locator(
+            'button[aria-label*="ダウンロード"], '
+            'a[aria-label*="ダウンロード"], '
+            'button[aria-label*="Download"], '
+            'a[aria-label*="Download"]')
+        if await direct.count() > 0:
+            return await save_via(direct.last.click)
+
+        # File-card form: 開く opens the preview, which carries
+        # the Export button.
+        cards = page.locator('button[aria-label$="を開く"]')
+        if await cards.count() > 0:
+            await cards.last.click()
+            for _ in range(10):
+                await asyncio.sleep(0.5)
+                result = await via_export()
+                if result is not None:
+                    return result
             return {"downloaded": False,
-                    "note": f"download control clicked but no "
-                            f"download completed: {exc!r}"}
-        return {"downloaded": True, "filename": name,
-                "size": os.path.getsize(dest), "path": dest}
+                    "note": "opened the latest file card but no "
+                            "Export button appeared in the "
+                            "preview"}
+        return {"downloaded": False,
+                "note": "no Export button, download control, or "
+                        "file card on this chat page (the latest "
+                        "reply may offer nothing downloadable)"}
 
 
 class DriverRegistry:
