@@ -385,6 +385,36 @@ async def supervisor_checks(tmp):
         check_true("second start is http2",
                    "--http2" in runner3.calls[1])
         await mgr3.stop()
+
+        # Health watch: tunnel connects at start, then dies
+        # while usque stays alive -> bounced after consecutive
+        # failed health probes, transport flipped.
+        class DyingProber:
+            def __init__(self):
+                self.calls = 0
+
+            async def __call__(self):
+                self.calls += 1
+                if self.calls == 1:
+                    return {"warp": "on", "loc": "SG"}
+                return None
+
+        old_interval = warp.HEALTH_INTERVAL_SECONDS
+        warp.HEALTH_INTERVAL_SECONDS = 0.05
+        try:
+            runner4 = FakeRunner()
+            mgr4 = make_manager(
+                tmp, "w-sup", enabled=True, prober=DyingProber(),
+                runner=runner4)
+            await mgr4.start()
+            check_true("health bounce restarted usque",
+                       await wait_for(
+                           lambda: len(runner4.calls) >= 2))
+            check_true("health bounce flipped to http2",
+                       "--http2" in runner4.calls[1])
+            await mgr4.stop()
+        finally:
+            warp.HEALTH_INTERVAL_SECONDS = old_interval
     finally:
         warp.POST_START_PROBE_DELAY = old_delay
         warp.RESTART_BACKOFF_SECONDS = old_backoff

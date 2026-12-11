@@ -67,6 +67,14 @@ PROBE_CACHE_SECONDS = 30.0
 # long enough for the MASQUE handshake on a healthy path.
 POST_START_PROBE_DELAY = 3.0
 RESTART_BACKOFF_SECONDS = 5.0
+# Tunnel health watch: usque can stay alive while its tunnel
+# silently dies (observed live 2026-12-11: enabled but not
+# connected, launches going direct into the region wall, no
+# self-recovery). Probe periodically; after this many
+# consecutive failures, bounce the process (flipping transport)
+# so the supervisor restarts it.
+HEALTH_INTERVAL_SECONDS = 60.0
+HEALTH_FAILURES_TO_BOUNCE = 2
 
 
 def parse_warp_enabled(raw: str | None) -> bool:
@@ -315,7 +323,7 @@ class WarpManager:
                       f"({'http2' if self._http2 else 'quic'} "
                       f"transport, socks {SOCKS_URL})", flush=True)
                 probe_task = asyncio.ensure_future(
-                    self._post_start_probe())
+                    self._health_watch())
                 try:
                     rc = await self._proc.wait()
                 finally:
@@ -331,18 +339,58 @@ class WarpManager:
             if not self._stopping:
                 await asyncio.sleep(RESTART_BACKOFF_SECONDS)
 
-    async def _post_start_probe(self) -> None:
+    @staticmethod
+    def _fields_connected(fields) -> bool:
+        return bool(fields
+                    and fields.get("warp") in ("on", "plus"))
+
+    async def _health_watch(self) -> None:
+        """Probe the tunnel after start, then periodically.
+
+        First probe (post-start): a failure on the default QUIC
+        transport flips to --http2 and bounces at once (blocked
+        UDP shape). After that, probe every health_interval; a
+        tunnel that dies while usque stays alive is bounced
+        (transport flipped) after health_failures_to_bounce
+        consecutive failures, so the supervisor restarts it
+        instead of launches silently going direct forever."""
         await asyncio.sleep(POST_START_PROBE_DELAY)
         fields = await self._probe(force=True)
-        if fields is not None or self._http2 or self._stopping:
+        failures = 0
+        if not self._fields_connected(fields) \
+                and not self._http2 \
+                and not self._stopping:
+            # QUIC never connected (the classic blocked-UDP
+            # shape): flip transport and bounce the process; the
+            # supervisor loop restarts it with --http2.
+            self._http2 = True
+            print("[warp] probe failed on quic transport — "
+                  "restarting usque with --http2", flush=True)
+            await self._terminate_proc()
             return
-        # QUIC never connected (the classic blocked-UDP shape):
-        # flip transport and bounce the process; the supervisor
-        # loop restarts it with --http2.
-        self._http2 = True
-        print("[warp] probe failed on quic transport — restarting "
-              "usque with --http2", flush=True)
-        await self._terminate_proc()
+        if not self._fields_connected(fields):
+            failures = 1
+        while not self._stopping:
+            await asyncio.sleep(HEALTH_INTERVAL_SECONDS)
+            if self._stopping:
+                return
+            fields = await self._probe(force=True)
+            if self._fields_connected(fields):
+                failures = 0
+                continue
+            failures += 1
+            print(f"[warp] health probe failed "
+                  f"({failures}/"
+                  f"{HEALTH_FAILURES_TO_BOUNCE})",
+                  flush=True)
+            if failures >= HEALTH_FAILURES_TO_BOUNCE:
+                self._http2 = not self._http2
+                print("[warp] tunnel dead while usque alive — "
+                      "bouncing with "
+                      f"{'http2' if self._http2 else 'quic'} "
+                      "transport", flush=True)
+                await self._terminate_proc()
+                return
 
     # -- readiness gate ---------------------------------------------
 
