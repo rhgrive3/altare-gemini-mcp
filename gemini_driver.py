@@ -1194,9 +1194,35 @@ _AGENTS_JS = """(cfg) => {
     panel_found: false,
     panel: null,
     entries: [],
+    subagents_running: 0,
     ready_state: document.readyState || '',
     app_mounted: appMounted,
   };
+  // Subagent-running indicator: a standalone line like
+  // "1 subagent running" under the latest reply (calibrated
+  // live 2026-12-11: parent chip read Complete, no stop
+  // button, yet a subagent was still running and the panel
+  // rows extracted empty). Anchored full-text match on
+  // leaf-most visible elements, so reply prose quoting the
+  // phrase inside a sentence cannot fabricate it.
+  const subRe = [
+    /^(\d+)\s+subagents?\s+running$/i,
+    /^(\d+)\s*体のサブエージェントが実行中$/,
+    /^サブエージェント\s*(\d+)\s*体が実行中$/,
+  ];
+  const subCands = leafMost(
+    qsa(document, 'div, span, p, li').filter(isVisible));
+  for (const el of subCands) {
+    const text = ((el.innerText || '') + '').trim();
+    if (!text || text.length > 40) continue;
+    for (const re of subRe) {
+      const m = text.match(re);
+      if (m) {
+        out.subagents_running = Math.max(
+          out.subagents_running, parseInt(m[1], 10) || 0);
+      }
+    }
+  }
   const panels = leafMost(
     qsa(document, cfg.panels).filter(isVisible));
   if (!panels.length) return out;
@@ -3095,14 +3121,17 @@ class GeminiDriver:
                 if not page.is_closed():
                     self._assert_chat_identity(page, chat_id)
                     generating = await self._is_generating(page)
-                    agents = await self._scrape_agents(page)
+                    capture = await self._scrape_agents_detailed(page)
+                    agents = capture["agents"]
                     decision, scanned = await self._scan_dialogs(page)
                     replies = await self._extract_replies_once(page)
                     self._assert_chat_identity(page, chat_id)
                     parent = ("generating" if generating else
                               "finished" if replies else "unknown")
                     if scanned:
-                        state = compute_task_state(parent, agents)
+                        state = compute_task_state(
+                            parent, agents,
+                            capture.get("subagents_running") or 0)
                         if decision.get("decision") in ("approve", "blocked"):
                             state = "generating"
             except Exception:  # noqa: BLE001 - a dead page is "unknown"
@@ -3602,7 +3631,7 @@ class GeminiDriver:
         agents=[] — never a transcript-derived guess."""
         empty = {"agents": [], "raw_texts": [], "panel_found": False,
                  "panel": None, "capture_reason": CAPTURE_OK,
-                 "note": None}
+                 "subagents_running": 0, "note": None}
         if self._lock.locked() \
                 and self._lock_owner is not asyncio.current_task():
             return {**empty, "capture_reason": CAPTURE_DRIVER_BUSY,
@@ -3634,6 +3663,7 @@ class GeminiDriver:
             return {**empty,
                     "capture_reason": CAPTURE_PANEL_NOT_FOUND,
                     "note": "panel capture returned no data"}
+        subagents_running = data.get("subagents_running") or 0
         candidates = data.get("entries") or []
         agents = self._agent_entries_from_candidates(candidates)
         raw = [str(c.get("text") or "")[:300]
@@ -3641,7 +3671,9 @@ class GeminiDriver:
         if data.get("panel_found"):
             return {"agents": agents, "raw_texts": raw[:50],
                     "panel_found": True, "panel": data.get("panel"),
-                    "capture_reason": CAPTURE_OK, "note": None}
+                    "capture_reason": CAPTURE_OK,
+                    "subagents_running": subagents_running,
+                    "note": None}
         # No panel: say why, in precedence order — a page still
         # loading and the region wall both render panel-less
         # pages that must not read as "plain chat".
@@ -3656,6 +3688,7 @@ class GeminiDriver:
                     "note": "the region-restriction wall is up; "
                             "no agent panel exists on it"}
         return {**empty, "capture_reason": CAPTURE_PANEL_NOT_FOUND,
+                "subagents_running": subagents_running,
                 "note": "no Task agent panel is present on this "
                         "page (structural selectors only; the "
                         "transcript is never scanned for agents)"}
@@ -3702,8 +3735,11 @@ class GeminiDriver:
                 "panel": detailed["panel"],
                 "capture_reason": detailed["capture_reason"],
                 "parent_state": parent_state,
+                "subagents_running":
+                    detailed.get("subagents_running") or 0,
                 "task_state": compute_task_state(
-                    parent_state, detailed["agents"]),
+                    parent_state, detailed["agents"],
+                    detailed.get("subagents_running") or 0),
                 "note": detailed["note"]}
 
     # -- helpers -----------------------------------------------------------
@@ -4966,13 +5002,17 @@ class GeminiDriver:
             parent_state = ("generating" if generating else
                             "finished" if replies else "unknown")
         agents = capture["agents"]
-        task_state = compute_task_state(parent_state, agents)
+        task_state = compute_task_state(
+            parent_state, agents,
+            capture.get("subagents_running") or 0)
         result = {
             "chat_id": chat_id,
             "state": task_state,
             "parent_state": parent_state,
             "task_state": task_state,
             "agents": agents,
+            "subagents_running":
+                capture.get("subagents_running") or 0,
             "panel_found": capture["panel_found"],
             "capture_reason": capture["capture_reason"],
             "latest_reply": latest,

@@ -104,6 +104,10 @@ def task_state_checks():
           "generating")
     check("garbage parent, no agents",
           compute_task_state(None, None), "unknown")
+    check("finished parent + subagent indicator",
+          compute_task_state("finished", [], 1), "generating")
+    check("finished parent + zero indicator",
+          compute_task_state("finished", [], 0), "finished")
 
     summary = agent_summary([agent("A", "running"),
                              agent("B", "running"),

@@ -159,18 +159,23 @@ AGENT_RUNNING_STATUSES = ("running",)
 
 
 def compute_task_state(parent_state: str | None,
-                       agents: list | None) -> str:
+                       agents: list | None,
+                       subagents_running: int = 0) -> str:
     """The chat's overall task state from the parent's state and
     the per-agent states:
 
       - "generating" when the parent is generating OR any agent
         is still running — a finished parent with running
         children is NOT finished (the production case this rule
-        exists for).
+        exists for). The page's own "N subagent(s) running"
+        indicator counts too: panel rows can extract empty
+        while subagents run (live 2026-12-11).
       - "finished" when the parent finished and no agent is
         running (agents all done/stopped/error, or none seen).
       - otherwise the parent's state itself ("unknown" stays
         "unknown" unless an agent is running)."""
+    if subagents_running:
+        return "generating"
     agents = agents or []
     if any((a or {}).get("status") in AGENT_RUNNING_STATUSES
            for a in agents):
