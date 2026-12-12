@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import functools
 import json
 import os
@@ -1751,6 +1752,27 @@ def is_page_crash_error(exc: BaseException | None) -> bool:
     return any(marker in message for marker in PAGE_CRASH_MARKERS)
 
 
+# Watcher-initiated polls must not count as driver activity:
+# the finished-chat sweep re-scans every 5 minutes for 2 hours,
+# and each scan resetting the idle clock meant the idle reaper
+# (15 min) could never close those browsers — two browsers sat
+# at 492/512 pids on 2026-12-12 with every chat finished.
+# Generating chats stay protected by the watch-set exclusion,
+# not by the activity clock.
+_SUPPRESS_ACTIVITY: contextvars.ContextVar[bool] = \
+    contextvars.ContextVar("suppress_activity", default=False)
+
+
+@contextlib.contextmanager
+def suppress_activity():
+    """Operations inside do not refresh the idle-reaper clock."""
+    token = _SUPPRESS_ACTIVITY.set(True)
+    try:
+        yield
+    finally:
+        _SUPPRESS_ACTIVITY.reset(token)
+
+
 def _crash_guarded(fn):
     """Decorator for GeminiDriver operations: when the operation
     raises a page-crash signature, invalidate the driver (tear
@@ -1767,7 +1789,8 @@ def _crash_guarded(fn):
 
     @functools.wraps(fn)
     async def wrapper(self, *args, **kwargs):
-        self.note_activity()
+        if not _SUPPRESS_ACTIVITY.get():
+            self.note_activity()
         try:
             return await fn(self, *args, **kwargs)
         except Exception as exc:  # noqa: BLE001 - re-raised

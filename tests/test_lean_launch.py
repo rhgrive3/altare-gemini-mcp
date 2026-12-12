@@ -351,6 +351,17 @@ async def activity_checks(tmp):
     drv.note_activity(1234.5)
     check("note_activity explicit", drv.last_activity, 1234.5)
 
+    # Watcher polls run under suppress_activity: they must not
+    # refresh the idle clock (the finished-chat sweep otherwise
+    # keeps finished browsers alive indefinitely).
+    with gemini_driver.suppress_activity():
+        await drv.probe_op()
+    check("suppressed op is not activity", drv.last_activity,
+          1234.5)
+    await drv.probe_op()
+    check_true("unsuppressed op notes activity again",
+               drv.last_activity > 1234.5)
+
     # Pure reporting is not activity: snapshot of a down driver
     # launches nothing and must not move the clock (otherwise
     # merely looking at an account would keep its browser alive).

@@ -131,6 +131,7 @@ from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse
 from starlette.routing import WebSocketRoute
 from starlette.websockets import WebSocket
 
+import gemini_driver
 from gemini_driver import (
     DriverRegistry,
     GeminiDriver,
@@ -294,7 +295,10 @@ async def _watcher_state_pass(label: str, chat_id: str) -> dict:
     _record_state (defined below; resolved at call time). A down
     browser is relaunched by the driver's own start path, so the
     MAX_BROWSERS cap machinery applies unchanged."""
-    result = await registry.get(label).get_state(chat_id)
+    # Watcher polls are not user activity: they must not keep
+    # the idle reaper from closing finished browsers.
+    with gemini_driver.suppress_activity():
+        result = await registry.get(label).get_state(chat_id)
     _record_state(label, chat_id, result)
     return result
 
