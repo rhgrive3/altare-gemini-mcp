@@ -433,6 +433,19 @@ class ChatWatcher:
         if self._entries.pop((label, chat_id), None) is not None:
             self._persist()
 
+    def remove_account(self, label: str) -> list[str]:
+        """Drop every watch/sweep entry for one account (the
+        force-close escape hatch). Returns removed chat ids."""
+        removed = [cid for (lab, cid) in list(self._entries)
+                   if lab == label]
+        for cid in removed:
+            self._entries.pop((label, cid), None)
+        for key in [k for k in self._recent if k[0] == label]:
+            self._recent.pop(key, None)
+        if removed:
+            self._persist()
+        return removed
+
     def note_finished(self, label: str, chat_id: str | None) -> None:
         """Record a chat as finished for the dialog-coverage
         sweep: it will be re-scanned every sweep_interval until

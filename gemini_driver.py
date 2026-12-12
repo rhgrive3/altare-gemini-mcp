@@ -68,7 +68,17 @@ SEL_PROMPT_INPUT = 'rich-textarea div[contenteditable="true"], div[role="textbox
 SEL_SEND_BUTTON = ('button[aria-label*="Send"], button[aria-label*="送信"], '
                    'button.send-button')
 # Stop button shown while a response is generating. UNVERIFIED
-SEL_STOP_BUTTON = 'button[aria-label*="Stop"], button[aria-label*="停止"]'
+# Exact labels only: the substring form matched unrelated
+# buttons containing 停止 and read a finished chat as
+# generating forever (2026-12-13, swarm chat Complete chip +
+# mic icon, parent_state stuck at generating, which also
+# blocked the browser cap for a third account).
+SEL_STOP_BUTTON = (
+    'button[aria-label="Stop response"], '
+    'button[aria-label="回答を停止"], '
+    'button[aria-label="Stop"], '
+    'button[aria-label="停止"]'
+)
 # Model picker. CALIBRATED 2026-12-08 against the live signed-in
 # UI: the picker's CLOSED button already displays the selected
 # model in a <span class="picker-primary-text"> (probed live:

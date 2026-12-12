@@ -1024,6 +1024,27 @@ async def gemini_stop(chat_id: str, account: str = "default") -> dict:
 
 
 @mcp.tool
+async def gemini_close_browser(account: str = "default") -> dict:
+    """Force-close one account's browser and drop its watcher
+    entries. The escape hatch when a chat is misread as
+    generating forever and the two-browser cap blocks a third
+    account (2026-12-13): closing frees the slot immediately.
+    The profile/login persists; the browser relaunches on the
+    account's next operation. In-progress generation in that
+    account is abandoned — use deliberately."""
+    try:
+        label = sanitize_account_label(account)
+        removed = watcher.remove_account(label)
+        driver = registry.get(label)
+        was_running = driver.is_running
+        await driver.close()
+        return {"account": label, "closed": was_running,
+                "watch_removed": removed}
+    except Exception as exc:  # noqa: BLE001
+        return _err(exc)
+
+
+@mcp.tool
 async def gemini_upload_file(chat_id: str, path: str = "",
                              account: str = "default",
                              content_base64: str = "",
