@@ -953,7 +953,10 @@ async def gemini_send_prompt(chat_id: str, text: str,
         return _err(exc)
     _record_send(label, chat_id, text, task_mode, model or None,
                  result=result)
-    _record_fingerprint(label, result.get("chat_id"), text)
+    if result.get("sent"):
+        # Only a confirmed submission arms the double-post guard;
+        # an unconfirmed send must stay retryable.
+        _record_fingerprint(label, result.get("chat_id"), text)
     out = {"account": label, **result}
     if idempotency_unverified:
         out["idempotency_unverified"] = True
@@ -1572,9 +1575,11 @@ async def _batch_send_one(index: int, item) -> dict:
                 **_err(exc)}
     _record_send(label, chat_id, text, task_mode, model or None,
                  result=result)
-    _record_fingerprint(label, result.get("chat_id"), text)
+    if result.get("sent"):
+        _record_fingerprint(label, result.get("chat_id"), text)
     return _with_launch_report(
-        label, {"index": index, "account": label, "ok": True,
+        label, {"index": index, "account": label,
+                "ok": bool(result.get("sent")),
                 "chat_id": result.get("chat_id"),
                 "state": result.get("state"), "result": result})
 

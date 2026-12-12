@@ -1857,6 +1857,27 @@ class ChatSession:
     created_at: float = field(default_factory=time.time)
 
 
+
+# Send-confirmation polling: how long to wait for the new user
+# message to appear after the send click.
+SEND_CONFIRM_POLLS = 30
+SEND_CONFIRM_INTERVAL = 1.0
+
+
+def _new_user_message_seen(baseline: list, messages: list,
+                           probe: str) -> bool:
+    """Send-confirmation evidence: a user message beyond the
+    pre-send baseline carries the prompt's probe text. Count
+    alone is not enough (a re-render can re-list old messages);
+    probe alone is not enough (the same prompt may already be
+    in the history from an earlier send)."""
+    if len(messages) <= len(baseline):
+        return False
+    new = messages[len(baseline):]
+    if not probe:
+        return True
+    return any(probe in (m or "") for m in new)
+
 class GeminiDriver:
     """Owns the Playwright persistent context and one Page per chat."""
 
@@ -3314,8 +3335,12 @@ class GeminiDriver:
         An unreadable page yields [] — the guard treats that as
         'not seen', and the retry docstring owns that risk."""
         page = await self._page_for(chat_id)
+        return await self._user_messages_on_page(page)
+
+    @staticmethod
+    async def _user_messages_on_page(page) -> list[str]:
         try:
-            return await page.evaluate(_USER_MESSAGES_JS)
+            return await page.evaluate(_USER_MESSAGES_JS) or []
         except Exception:  # noqa: BLE001 - no evidence
             return []
 
@@ -4859,6 +4884,16 @@ class GeminiDriver:
                     "selected": verification["selected"]}
             elif model:
                 notes["model"] = await self.set_model(page, model)
+            # Pre-send baseline for send confirmation: the user
+            # messages already in the chat. Success is reported
+            # ONLY when a NEW user message carrying this prompt
+            # appears after the click (live incident 2026-12-12:
+            # follow-up sends to existing Task chats returned
+            # state=generating while the text sat unsent in the
+            # composer — the old check only waited for a chat id
+            # in the URL, which an existing chat already has).
+            baseline_messages = await self._user_messages_on_page(
+                page)
             box = page.locator(SEL_PROMPT_INPUT).first  # UNVERIFIED
             # Wait for the composer to be really usable, then let the
             # app settle. Sending into a not-yet-hydrated editor is a
@@ -4886,33 +4921,81 @@ class GeminiDriver:
                 actual = (await box.inner_text()).strip()
             except Exception:  # noqa: BLE001 - fall through to fill()
                 actual = ""
-            if probe_text and probe_text not in actual:
+            if probe_text and (probe_text not in actual
+                               or actual.count(probe_text) > 1
+                               or len(actual) < len(text) * 0.9):
+                # Not typed, double-inserted, or truncated:
+                # replace the composer content wholesale.
                 await box.fill(text)
             self._assert_chat_identity(page, chat_id)
-            send = page.locator(SEL_SEND_BUTTON)
-            try:
-                await send.first.wait_for(state="visible",
-                                          timeout=5_000)
-                await send.first.click()
-            except Exception:  # noqa: BLE001 - no button: Enter sends
-                await page.keyboard.press("Enter")
-            # After the first send in a new chat, the URL gains the id.
-            for _ in range(30):
-                cid = await self._current_chat_id(page)
-                if cid:
+
+            async def _click_send() -> None:
+                send = page.locator(SEL_SEND_BUTTON)
+                try:
+                    await send.first.wait_for(state="visible",
+                                              timeout=5_000)
+                    await send.first.click()
+                except Exception:  # noqa: BLE001 - Enter sends
+                    await page.keyboard.press("Enter")
+
+            await _click_send()
+            # Confirm the submission actually landed: poll for a
+            # NEW user message carrying the prompt. One re-click
+            # is allowed while the text still sits in the
+            # composer and no new message has appeared (the
+            # first click can land before the button enables);
+            # never re-click once the composer has cleared, so a
+            # slow submission cannot double-post.
+            reclicked = False
+            composer_has_text = True
+            messages_after = baseline_messages
+            for tick in range(SEND_CONFIRM_POLLS):
+                await asyncio.sleep(SEND_CONFIRM_INTERVAL)
+                messages_after = \
+                    await self._user_messages_on_page(page)
+                if _new_user_message_seen(baseline_messages,
+                                          messages_after,
+                                          probe_text):
+                    cid = await self._current_chat_id(page) \
+                        or chat_id
                     self._assert_chat_identity(page, chat_id)
-                    self._chats[cid] = ChatSession(chat_id=cid, page=page)
+                    if cid and cid != "new":
+                        self._chats[cid] = ChatSession(
+                            chat_id=cid, page=page)
                     # Post-send observation: watch briefly for an
                     # approval dialog the new generation opens
                     # with (Task mode can ask immediately) and
                     # auto-approve it when allowed.
-                    observed = await self._observe_approvals(page, cid)
-                    return {"chat_id": cid, "state": "generating",
+                    observed = await self._observe_approvals(
+                        page, cid)
+                    return {"chat_id": cid, "sent": True,
+                            "state": "generating",
                             **notes, **observed}
-                await asyncio.sleep(1)
+                try:
+                    composer_now = (await box.inner_text()).strip()
+                except Exception:  # noqa: BLE001
+                    composer_now = ""
+                composer_has_text = bool(
+                    probe_text and probe_text in composer_now)
+                if (tick >= 4 and not reclicked
+                        and composer_has_text):
+                    reclicked = True
+                    await _click_send()
             return {"chat_id": await self._current_chat_id(page),
-                    "state": "unknown",
-                    "warning": "No chat id appeared in URL after send.",
+                    "sent": False,
+                    "state": "send_unconfirmed",
+                    "error_kind": "send_unconfirmed",
+                    "warning": "No new user message appeared after "
+                               "the send click; the prompt may "
+                               "still be in the composer. Not "
+                               "resent automatically.",
+                    "evidence": {
+                        "user_messages_before":
+                            len(baseline_messages),
+                        "user_messages_after":
+                            len(messages_after),
+                        "composer_has_text": composer_has_text,
+                        "reclicked": reclicked},
                     **notes}
 
     async def _is_generating(self, page: Page) -> bool:

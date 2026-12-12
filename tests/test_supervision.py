@@ -603,7 +603,8 @@ class GuardDriver:
                           model=None, strict_model=False):
         self.sends.append((chat_id, text))
         self.messages.append(text)
-        return {"chat_id": chat_id, "state": "generating"}
+        return {"chat_id": chat_id, "sent": True,
+                "state": "generating"}
 
     async def get_user_messages(self, chat_id):
         if not self.messages_readable:

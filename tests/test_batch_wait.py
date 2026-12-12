@@ -89,7 +89,7 @@ class FakeDriver:
         self.calls.append((chat_id, text))
         if "explode" in text:
             raise RuntimeError("driver blew up")
-        return {"chat_id": "f00df00df00df00d",
+        return {"chat_id": "f00df00df00df00d", "sent": True,
                 "state": "generating"}
 
 
@@ -182,7 +182,8 @@ async def wait_any_checks():
     clock2 = FakeClock()
 
     async def never(label, chat_id):
-        return {"chat_id": chat_id, "state": "generating"}
+        return {"chat_id": chat_id, "sent": True,
+                "state": "generating"}
 
     out = await server._wait_any(never, [{"chat_id": "aaa"}], 12,
                                  poll_seconds=5.0,

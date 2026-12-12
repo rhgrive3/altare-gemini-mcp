@@ -519,6 +519,143 @@ async def strict_abort_checks():
     print("ok: strict_model abort")
 
 
+# -- send confirmation (2026-12-12 false-generating incident) ----------------
+
+class ComposerLocator:
+    def __init__(self, page):
+        self.page = page
+
+    @property
+    def first(self):
+        return self
+
+    async def wait_for(self, state=None, timeout=None):
+        pass
+
+    async def click(self, timeout=None):
+        pass
+
+    async def inner_text(self):
+        return self.page.composer
+
+    async def fill(self, text):
+        self.page.composer = text
+
+
+class SendButtonLocator:
+    def __init__(self, page):
+        self.page = page
+
+    @property
+    def first(self):
+        return self
+
+    async def wait_for(self, state=None, timeout=None):
+        pass
+
+    async def click(self, timeout=None):
+        self.page.send_clicks += 1
+        if self.page.submit_on_click:
+            self.page.messages.append(self.page.composer)
+            self.page.composer = ""
+
+
+class SendKeyboard:
+    def __init__(self, page):
+        self.page = page
+
+    async def press(self, key):
+        if key == "Backspace":
+            self.page.composer = ""
+
+    async def insert_text(self, text):
+        self.page.composer += text
+
+
+class SendPage:
+    """Existing Task chat: URL already carries the chat id (the
+    old confirmation's blind spot). submit_on_click=False models
+    the 2026-12-12 incident: text typed, click lands, nothing
+    is submitted, composer keeps the text."""
+
+    def __init__(self, submit_on_click):
+        self.url = CHAT_URL
+        self.composer = ""
+        self.messages = ["earlier prompt"]
+        self.send_clicks = 0
+        self.submit_on_click = submit_on_click
+        self.keyboard = SendKeyboard(self)
+
+    async def evaluate(self, js, arg=None):
+        if js is gemini_driver._USER_MESSAGES_JS:
+            return list(self.messages)
+        raise AssertionError(f"unexpected evaluate: {js!r}")
+
+    def locator(self, selector):
+        if selector == gemini_driver.SEL_PROMPT_INPUT:
+            return ComposerLocator(self)
+        if selector == gemini_driver.SEL_SEND_BUTTON:
+            return SendButtonLocator(self)
+        return NoLocator()
+
+
+async def send_confirmation_checks():
+    gemini_driver.SEND_CONFIRM_POLLS = 8
+    gemini_driver.SEND_CONFIRM_INTERVAL = 0.01
+
+    # Evidence helper: count + probe, both required.
+    seen = gemini_driver._new_user_message_seen
+    check("evidence: no new message",
+          seen(["a"], ["a"], "x"), False)
+    check("evidence: new message without probe",
+          seen(["a"], ["a", "b"], "x"), False)
+    check("evidence: probe only in old message",
+          seen(["x prompt"], ["x prompt"], "x"), False)
+    check("evidence: new message with probe",
+          seen(["a"], ["a", "x prompt"], "x"), True)
+
+    async def run(page):
+        driver = make_driver(page)
+
+        async def no_login(p):
+            return None
+
+        async def no_observe(p, cid):
+            return {"auto_approved": [], "pending_dialog": None}
+
+        driver._require_login = no_login
+        driver._observe_approvals = no_observe
+        return await driver.send_prompt(
+            "abc123def456", "follow-up instruction text")
+
+    # Click submits: confirmed, generating.
+    page = SendPage(submit_on_click=True)
+    result = await run(page)
+    check("submitted send: sent", result.get("sent"), True)
+    check("submitted send: state", result.get("state"),
+          "generating")
+    check("submitted send: one click", page.send_clicks, 1)
+
+    # Click never submits (the incident): exactly one re-click,
+    # then send_unconfirmed — never generating.
+    page = SendPage(submit_on_click=False)
+    result = await run(page)
+    check("unsubmitted send: sent", result.get("sent"), False)
+    check("unsubmitted send: state", result.get("state"),
+          "send_unconfirmed")
+    check("unsubmitted send: error_kind",
+          result.get("error_kind"), "send_unconfirmed")
+    check("unsubmitted send: one re-click only",
+          page.send_clicks, 2)
+    check("unsubmitted send: evidence composer",
+          result["evidence"]["composer_has_text"], True)
+    check("unsubmitted send: evidence counts",
+          (result["evidence"]["user_messages_before"],
+           result["evidence"]["user_messages_after"]), (1, 1))
+
+    print("ok: send confirmation")
+
+
 def main():
     asyncio.run(state_separation_checks())
     agent_detail_checks()
@@ -530,6 +667,7 @@ def main():
     asyncio.run(verify_model_checks())
     asyncio.run(picker_label_checks())
     asyncio.run(strict_abort_checks())
+    asyncio.run(send_confirmation_checks())
     print("all supervision driver checks passed")
 
 

@@ -157,6 +157,9 @@ class SendLocator:
 
     async def click(self, timeout=None):
         self.page.send_clicked = True
+        if self.page.typed_text:
+            self.page.messages.append(self.page.typed_text)
+            self.page.typed_text = ""
 
 
 class FakeKeyboard:
@@ -193,6 +196,7 @@ class TogglePage:
         self.composer_explodes = False
         self.composer_touched = False
         self.typed_text = ""
+        self.messages = []
         self.send_clicked = False
         self.keyboard = FakeKeyboard(self)
 
@@ -207,6 +211,8 @@ class TogglePage:
                 placeholder = CHAT_PLACEHOLDER
             return {"present": True, "placeholder": placeholder,
                     "tag": "div", "class": "composer"}
+        if js is gemini_driver._USER_MESSAGES_JS:
+            return list(self.messages)
         if js is gemini_driver._DIALOGS_JS:
             return {"has_password_input": False,
                     "has_otp_input": False, "containers": []}
