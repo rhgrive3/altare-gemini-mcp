@@ -204,7 +204,7 @@ def smoke_checks(tmp):
                               "method": "tools/list", "params": {}},
                         headers=headers)
         tools = _result_payload(r)["result"]["tools"]
-        check("smoke tools/list count", len(tools), 38)
+        check("smoke tools/list count", len(tools), 39)
         by_name = {t["name"]: t for t in tools}
         check("gemini_set_task_mode present",
               "gemini_set_task_mode" in by_name, True)

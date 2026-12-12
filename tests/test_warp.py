@@ -484,7 +484,7 @@ async def server_checks():
     check("browser_status warp block", result["warp"],
           {"enabled": False, "connected": False, "egress_loc": None,
            "proxy_applied": False})
-    check("tool count current", result["server"]["tool_count"], 38)
+    check("tool count current", result["server"]["tool_count"], 39)
     print("all warp server checks passed")
 
 

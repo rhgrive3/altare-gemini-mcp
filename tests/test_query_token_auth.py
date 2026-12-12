@@ -97,7 +97,7 @@ def main():
                         headers=session_headers)
         check("tools/list status", r.status_code, 200)
         tools = _result_payload(r)["result"]["tools"]
-        check("tools/list count", len(tools), 38)
+        check("tools/list count", len(tools), 39)
 
     print("all query-token auth checks passed")
 
