@@ -312,6 +312,8 @@ def test_cgroup_resources():
         "/sys/fs/cgroup/pids.max": "1024\n",
         "/sys/fs/cgroup/memory.current": "1073741824\n",
         "/sys/fs/cgroup/memory.max": "max\n",
+        "/sys/fs/cgroup/memory.stat":
+            "anon 734003200\nfile 340000000\nkernel 12345\n",
     }
     out = read_cgroup_resources(read_text=v2.get)
     check("cgroup v2 pids_current", out["pids_current"], 412)
@@ -321,6 +323,8 @@ def test_cgroup_resources():
           1073741824)
     check("cgroup v2 memory_max 'max' string", out["memory_max_bytes"],
           "max")
+    check("cgroup memory anon", out["memory_anon_bytes"], 734003200)
+    check("cgroup memory file", out["memory_file_bytes"], 340000000)
 
     v1_only = {
         "/sys/fs/cgroup/pids/pids.current": "7",
@@ -338,7 +342,8 @@ def test_cgroup_resources():
     check("cgroup all missing", out,
           {"pids_current": None, "pids_max": None,
            "memory_current_bytes": None, "memory_max_bytes": None,
-           "pids_used_pct": None})
+           "memory_anon_bytes": None, "memory_file_bytes": None,
+           "memory_kernel_bytes": None, "pids_used_pct": None})
 
     unlimited = {
         "/sys/fs/cgroup/pids.current": "5",

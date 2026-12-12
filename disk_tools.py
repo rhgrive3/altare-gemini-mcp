@@ -199,6 +199,21 @@ def read_cgroup_resources(read_text=None) -> dict:
         if raw is None:
             raw = read(v1_path)
         out[key] = _parse_cgroup_value(raw)
+    # memory.current counts page cache too, so a near-ceiling
+    # reading can be mostly reclaimable file cache rather than
+    # real pressure (2026-12-12: 4.44/4.72 GB with two browsers
+    # up — anon vs file was indistinguishable). memory.stat
+    # splits it: anon is the unreclaimable part that matters.
+    stat_raw = read("/sys/fs/cgroup/memory.stat")
+    stat = {}
+    if stat_raw:
+        for line in stat_raw.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1].isdigit():
+                stat[parts[0]] = int(parts[1])
+    out["memory_anon_bytes"] = stat.get("anon")
+    out["memory_file_bytes"] = stat.get("file")
+    out["memory_kernel_bytes"] = stat.get("kernel")
     current, maximum = out["pids_current"], out["pids_max"]
     if isinstance(current, int) and isinstance(maximum, int) \
             and maximum > 0:
