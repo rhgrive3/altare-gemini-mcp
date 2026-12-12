@@ -147,6 +147,7 @@ from disk_tools import (
     build_usage_report,
     cleanup_profiles,
     disk_usage_fraction,
+    process_census,
     read_cgroup_resources,
     resolve_data_dir,
 )
@@ -1400,7 +1401,8 @@ async def gemini_health(account: str = "default") -> dict:
                "disk_used_fraction": (round(fraction, 4)
                                       if fraction is not None
                                       else None),
-               "resources": read_cgroup_resources(),
+               "resources": {**read_cgroup_resources(),
+                             "process_census": process_census()},
                "error_kind": error_kind}
         if error_kind == "disk_full" \
                 and result.get("health") != "disk_full":

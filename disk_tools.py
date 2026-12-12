@@ -223,6 +223,54 @@ def read_cgroup_resources(read_text=None) -> dict:
     return out
 
 
+def process_census(proc_root: str = "/proc") -> dict:
+    """Thread census by process category, from /proc.
+
+    pids.current counts THREADS, and the recurring ceiling
+    hits (492/512, 507/512) could not be attributed from the
+    cgroup totals alone. Categories: chrome renderer / gpu /
+    utility / zygote / browser (by --type=), python, other.
+    Each value is {"processes": n, "threads": n}. Unreadable
+    entries are skipped; never raises."""
+    census: dict[str, dict] = {}
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return census
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(os.path.join(proc_root, entry, "cmdline"),
+                      "rb") as fh:
+                cmdline = fh.read().decode("utf-8", "replace")
+            threads = 1
+            with open(os.path.join(proc_root, entry, "status"),
+                      encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if line.startswith("Threads:"):
+                        threads = int(line.split()[1])
+                        break
+        except (OSError, ValueError, IndexError):
+            continue
+        if "chrome" in cmdline or "chromium" in cmdline:
+            category = "chrome_browser"
+            for kind in ("renderer", "gpu-process", "utility",
+                         "zygote"):
+                if f"--type={kind}" in cmdline:
+                    category = f"chrome_{kind.replace('-process', '')}"
+                    break
+        elif "python" in cmdline:
+            category = "python"
+        else:
+            category = "other"
+        bucket = census.setdefault(
+            category, {"processes": 0, "threads": 0})
+        bucket["processes"] += 1
+        bucket["threads"] += threads
+    return census
+
+
 def build_usage_report(data_dir: str,
                        profiles: list[tuple[str, str]]) -> dict:
     """The server_disk_usage payload.

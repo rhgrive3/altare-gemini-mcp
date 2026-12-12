@@ -824,6 +824,10 @@ LEAN_SWITCH_ARGS = (
     "--num-raster-threads=1",
     "--disable-background-networking",  # Playwright default — deduped
     "--disable-sync",
+    "--disable-extensions",
+    "--mute-audio",
+    "--disable-notifications",
+    "--no-first-run",
     "--disable-component-update",       # Playwright default — deduped
     "--disable-default-apps",           # Playwright default — deduped
 )
@@ -1878,6 +1882,16 @@ class ChatSession:
     chat_id: str
     page: Page
     created_at: float = field(default_factory=time.time)
+    last_used: float = field(default_factory=time.time)
+
+
+# Open chat pages per browser cap. Every page is a heavy Task
+# transcript DOM plus renderer threads against the 512-pid
+# cgroup ceiling (507/512 measured 2026-12-13 with 5 pages on
+# one browser). Pages beyond the cap are closed LRU-first,
+# skipping any that is generating; a closed chat reopens on
+# next use.
+MAX_OPEN_CHAT_PAGES = 2
 
 
 
@@ -4022,6 +4036,7 @@ class GeminiDriver:
         if chat_id != "new" and chat_id in self._chats:
             page = self._chats[chat_id].page
             if not page.is_closed() and self._chat_id_from_url(page.url) == chat_id:
+                self._chats[chat_id].last_used = time.time()
                 return page
             # A redirected or replaced page is not evidence of completion.
             # Never navigate a page now displaying another conversation.
@@ -4034,6 +4049,7 @@ class GeminiDriver:
             if chat_id != "new":
                 self._assert_chat_identity(page, chat_id)
                 self._chats[chat_id] = ChatSession(chat_id=chat_id, page=page)
+                await self._prune_chat_pages(keep=chat_id)
         except BaseException:
             # Only this newly-created, unregistered page is ours to close.
             try:
@@ -4042,6 +4058,37 @@ class GeminiDriver:
                 pass
             raise
         return page
+
+    async def _prune_chat_pages(self, keep: str) -> None:
+        """Close least-recently-used chat pages beyond
+        MAX_OPEN_CHAT_PAGES. Generating pages and the `keep`
+        chat are never closed; a page whose generating check
+        errors is kept (unverifiable = busy, same rule as
+        is_idle)."""
+        while len(self._chats) > MAX_OPEN_CHAT_PAGES:
+            candidates = sorted(
+                (s for cid, s in self._chats.items() if cid != keep),
+                key=lambda s: s.last_used)
+            closed_any = False
+            for session in candidates:
+                try:
+                    if session.page.is_closed():
+                        del self._chats[session.chat_id]
+                        closed_any = True
+                        break
+                    if await self._is_generating(session.page):
+                        continue
+                except Exception:  # noqa: BLE001 - unverifiable = busy
+                    continue
+                del self._chats[session.chat_id]
+                try:
+                    await session.page.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                closed_any = True
+                break
+            if not closed_any:
+                return
 
     async def _current_chat_id(self, page: Page) -> str | None:
         return self._chat_id_from_url(page.url)

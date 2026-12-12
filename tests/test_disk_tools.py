@@ -37,6 +37,7 @@ from disk_tools import (  # noqa: E402
     cleanup_profile,
     cleanup_profiles,
     plan_profile_cleanup,
+    process_census,
     read_cgroup_resources,
     resolve_data_dir,
 )
@@ -358,6 +359,27 @@ def test_cgroup_resources():
     check("cgroup junk reads null", out["pids_current"], None)
 
 
+def test_process_census():
+    with tempfile.TemporaryDirectory() as tmp:
+        def fake(pid, cmdline, threads):
+            d = os.path.join(tmp, str(pid))
+            os.makedirs(d)
+            with open(os.path.join(d, "cmdline"), "wb") as fh:
+                fh.write(cmdline.replace(" ", chr(0)).encode())
+            with open(os.path.join(d, "status"), "w") as fh:
+                fh.write(f"Name:\tx\nThreads:\t{threads}\n")
+        fake(1, "/opt/chrome/chrome --type=renderer", 40)
+        fake(2, "/opt/chrome/chrome --type=gpu-process", 25)
+        fake(3, "/opt/chrome/chrome", 60)
+        fake(4, "python3 server.py", 12)
+        out = process_census(tmp)
+    check("census renderer", out["chrome_renderer"],
+          {"processes": 1, "threads": 40})
+    check("census gpu", out["chrome_gpu"]["threads"], 25)
+    check("census browser", out["chrome_browser"]["threads"], 60)
+    check("census python", out["python"]["threads"], 12)
+
+
 def main():
     test_resolve_data_dir()
     test_usage_report()
@@ -366,6 +388,7 @@ def main():
     test_cleanup_path_safety()
     test_launch_cache_caps()
     test_cgroup_resources()
+    test_process_census()
     print("all disk-tools checks passed")
 
 

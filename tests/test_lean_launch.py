@@ -340,6 +340,40 @@ class _ProbeDriver(GeminiDriver):
         return "ok"
 
 
+class _FakePage:
+    def __init__(self, generating=False):
+        self.generating = generating
+        self.closed = False
+
+    def is_closed(self):
+        return self.closed
+
+    async def close(self):
+        self.closed = True
+
+
+async def prune_checks(tmp):
+    drv = GeminiDriver(profile_dir=os.path.join(tmp, "acc-prune"))
+
+    async def fake_generating(page):
+        return page.generating
+    drv._is_generating = fake_generating
+    pages = {}
+    for i, cid in enumerate(["aaaa1111", "bbbb2222", "cccc3333"]):
+        page = _FakePage(generating=(cid == "aaaa1111"))
+        pages[cid] = page
+        session = gemini_driver.ChatSession(chat_id=cid, page=page)
+        session.last_used = 1000.0 + i
+        drv._chats[cid] = session
+    await drv._prune_chat_pages(keep="cccc3333")
+    check("prune keeps cap", sorted(drv._chats),
+          ["aaaa1111", "cccc3333"])
+    check_true("prune closed LRU idle page", pages["bbbb2222"].closed)
+    check_true("prune spared generating page",
+               not pages["aaaa1111"].closed)
+    print("all prune checks passed")
+
+
 async def activity_checks(tmp):
     drv = _ProbeDriver(profile_dir=os.path.join(tmp, "acc-act"))
     check("activity starts unset", drv.last_activity, None)
@@ -541,6 +575,7 @@ async def main():
     args_checks()
     await launch_checks(_TMP)
     await activity_checks(_TMP)
+    await prune_checks(_TMP)
     await reaper_checks()
     await watcher_checks(_TMP)
     print("ALL LEAN LAUNCH + IDLE REAPER CHECKS PASSED")
