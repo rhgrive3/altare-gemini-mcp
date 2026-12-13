@@ -5131,7 +5131,16 @@ class GeminiDriver:
         # On an existing chat the extraction is patient (see
         # _extract_replies_patient): the conversation may still be
         # rendering when we arrive.
-        replies, attempts = await self._extract_replies_patient(page)
+        # Bounded: on huge Task transcripts under pid pressure
+        # extraction can hang for minutes, holding the driver
+        # lock and timing out every queued caller (2026-12-13,
+        # P1 chat read timeout at 494/512 pids). A bounded
+        # unknown beats a multi-minute stall.
+        try:
+            replies, attempts = await asyncio.wait_for(
+                self._extract_replies_patient(page), timeout=30)
+        except asyncio.TimeoutError:
+            replies, attempts = [], 0
         if attempts > 1:
             # The wait means the page was still rendering when we
             # arrived, so the Stop-button sample above may predate
@@ -5155,8 +5164,14 @@ class GeminiDriver:
         # says the page was mid-load, settle once and capture
         # again before classifying, so a rendering race never
         # reads as a finished/empty chat.
-        capture = await self._scrape_agents_detailed(
-            page, expected_chat_id=chat_id)
+        try:
+            capture = await asyncio.wait_for(
+                self._scrape_agents_detailed(
+                    page, expected_chat_id=chat_id), timeout=30)
+        except asyncio.TimeoutError:
+            capture = {"agents": [], "subagents_running": 0,
+                       "panel_found": False,
+                       "capture_reason": "timeout"}
         if capture["capture_reason"] == CAPTURE_PAGE_LOADING:
             await asyncio.sleep(STATE_SETTLE_WAIT)
             capture = await self._scrape_agents_detailed(
@@ -5178,8 +5193,10 @@ class GeminiDriver:
                 capture.get("subagents_running") or 0,
             "panel_found": capture["panel_found"],
             "capture_reason": capture["capture_reason"],
-            "latest_reply": latest,
-            "all_replies": replies,
+            "latest_reply": latest[:20000],
+            # Capped: returning every reply of a huge transcript
+            # on every poll is megabytes through the MCP edge.
+            "all_replies": [r[:4000] for r in replies[-3:]],
             "response_count": len(replies),
             "url": page.url,
         }
