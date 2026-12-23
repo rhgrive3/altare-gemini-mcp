@@ -75,12 +75,26 @@ RUN pip install -r requirements.txt
 # to provide silently and python:slim does not — without it every
 # browser launch died at driver start (observed live 2026-12-09:
 # "error while loading shared libraries: libatomic.so.1").
+# Split into three layers (2026-12-23): after a 10-day gap since the
+# previous build, the unpinned base + Chrome had both moved, so nearly
+# every layer was a fresh download and Altare's image install failed
+# repeatedly with no installer output. Keeping each layer well under
+# the 222 MB size its pull died on before (see header) makes a fresh
+# install pull several small layers instead of a few large ones.
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC \
         apt-get install -y --no-install-recommends \
         tigervnc-standalone-server \
-        fonts-noto-cjk fonts-liberation \
         tzdata ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC \
+        apt-get install -y --no-install-recommends \
+        fonts-noto-cjk fonts-liberation \
+    && rm -rf /var/lib/apt/lists/*
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC \
+        apt-get install -y --no-install-recommends \
         libasound2 libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 \
         libcairo2 libcups2 libcurl3-gnutls libdbus-1-3 libexpat1 \
         libgbm1 libglib2.0-0 libgtk-3-0 libnspr4 libnss3 \
