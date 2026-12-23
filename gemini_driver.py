@@ -729,7 +729,7 @@ def parse_auto_approve_model(raw: str | None) -> str:
     lines here run Neon, hence the default; an explicit empty /
     0 / false / no / off / none disables the guard."""
     if raw is None:
-        return "Neon"
+        return ""
     value = str(raw).strip()
     if value.lower() in ("", "0", "false", "no", "off", "none"):
         return ""
