@@ -54,9 +54,12 @@ RUN apt-get update \
     && sha256sum /chrome-root/opt/google/chrome/chrome \
         | cut -d' ' -f1 > /chrome-parts/chrome.sha256 \
     && rm /chrome-root/opt/google/chrome/chrome \
-    && mkdir -p /chrome-extra \
-    && mv /chrome-root/opt/google/chrome/locales /chrome-extra/ \
-    && mv /chrome-root/opt/google/chrome/WidevineCdm /chrome-extra/
+    && mkdir -p /chrome-extra/locales \
+    && mv /chrome-root/opt/google/chrome/locales/ja.pak \
+        /chrome-root/opt/google/chrome/locales/en-US.pak \
+        /chrome-extra/locales/ \
+    && rm -rf /chrome-root/opt/google/chrome/locales \
+        /chrome-root/opt/google/chrome/WidevineCdm
 
 FROM python:3.12-slim-bookworm
 
@@ -149,7 +152,6 @@ RUN apt-get update \
 # everything except the main binary in two COPY layers (locales and
 # Widevine split out), the binary itself as four part layers.
 COPY --from=chrome-builder /chrome-extra/locales/ /opt/google/chrome/locales/
-COPY --from=chrome-builder /chrome-extra/WidevineCdm/ /opt/google/chrome/WidevineCdm/
 COPY --from=chrome-builder /chrome-root/opt/google/chrome/ /opt/google/chrome/
 COPY --from=chrome-builder /chrome-parts/chrome.part-aa /opt/google/chrome-parts/
 COPY --from=chrome-builder /chrome-parts/chrome.part-ab /opt/google/chrome-parts/
