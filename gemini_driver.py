@@ -4707,7 +4707,12 @@ class GeminiDriver:
         if not label or not model:
             return False
         label = label.strip()
-        return label == model or label.startswith(model)
+        aliases = {"Neon": ("Neon", "ネオン"),
+                   "Helium": ("Helium", "ヘリウム"),
+                   "Hydrogen": ("Hydrogen", "水素")}
+        names = aliases.get(model, (model,))
+        return any(label == name or label.startswith(name)
+                   for name in names)
 
     @staticmethod
     def _choose_picker_candidate(facts) -> int | None:
