@@ -1170,6 +1170,49 @@ _DIALOGS_JS = """() => {
       buttons,
     });
   }
+  // Inline approval cards (Task-mode command execution) are not
+  // dialog/modal/approval-classed elements: they render as a
+  // plain card in the transcript with 許可する/許可しない (or
+  // Allow/Don't allow) buttons. Find approve-labelled buttons
+  // outside the containers above and use the nearest ancestor
+  // that also holds the deny button as the container.
+  const approveLabels = ['許可する', 'allow', 'approve'];
+  const denyLabels = ['許可しない', "don't allow", 'deny'];
+  const btnText = (btn) => ((btn.innerText ||
+    btn.getAttribute('aria-label') || '') + '').trim();
+  for (const btn of document.querySelectorAll(
+      'button, [role="button"]')) {
+    if (facts.containers.length >= 5) break;
+    if (!isVisible(btn)) continue;
+    if (btn.hasAttribute('data-gemini-approve-btn')) continue;
+    if (!approveLabels.includes(btnText(btn).toLowerCase()))
+      continue;
+    let anc = btn.parentElement;
+    for (let depth = 0; anc && depth < 10; depth++) {
+      const sibs = Array.from(anc.querySelectorAll(
+        'button, [role="button"]')).filter(isVisible);
+      if (sibs.some(b => denyLabels.includes(
+          btnText(b).toLowerCase()))) {
+        const ci = facts.containers.length;
+        const buttons = [];
+        for (const b of sibs) {
+          const disabled = b.disabled === true ||
+            b.getAttribute('aria-disabled') === 'true';
+          b.setAttribute('data-gemini-approve-btn',
+                         ci + ':' + buttons.length);
+          buttons.push({text: btnText(b).slice(0, 80),
+                        disabled});
+        }
+        facts.containers.push({
+          text: ((anc.innerText || '') + '').trim()
+            .slice(0, 2000),
+          buttons,
+        });
+        break;
+      }
+      anc = anc.parentElement;
+    }
+  }
   return facts;
 }"""
 
