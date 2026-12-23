@@ -27,6 +27,37 @@
 # zombie sweep reads /proc + os.kill, disk tools are shutil/os, the
 # core guard is the resource module — so no procps/coreutils extras
 # are required.)
+# Chrome builder stage: downloads the google-chrome-stable .deb and
+# splits the 311 MB chrome binary into 80 MB parts. The final image
+# COPYs each part as its own layer (22-40 MB compressed each) and
+# reassembles the binary at container start — a single 212 MB Chrome
+# layer repeatedly failed Altare's image install (2026-12-23, same
+# failure as the 222 MB layer on 2026-12-09), while ~86 MB layers
+# pull fine. The browser itself is unchanged: real Google Chrome
+# stable, byte-identical after reassembly (sha256 checked at build
+# and at startup).
+FROM python:3.12-slim-bookworm AS chrome-builder
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive \
+        apt-get install -y --no-install-recommends \
+        wget gnupg ca-certificates \
+    && wget -q -O - https://dl.google.com/linux/linux_signing_key.pub \
+        | gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg \
+    && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" \
+        > /etc/apt/sources.list.d/google-chrome.list \
+    && apt-get update \
+    && cd /tmp && apt-get download google-chrome-stable \
+    && dpkg-deb -x google-chrome-stable_*.deb /chrome-root \
+    && mkdir -p /chrome-parts \
+    && split -b 80M /chrome-root/opt/google/chrome/chrome \
+        /chrome-parts/chrome.part- \
+    && sha256sum /chrome-root/opt/google/chrome/chrome \
+        | cut -d' ' -f1 > /chrome-parts/chrome.sha256 \
+    && rm /chrome-root/opt/google/chrome/chrome \
+    && mkdir -p /chrome-extra \
+    && mv /chrome-root/opt/google/chrome/locales /chrome-extra/ \
+    && mv /chrome-root/opt/google/chrome/WidevineCdm /chrome-extra/
+
 FROM python:3.12-slim-bookworm
 
 ENV PYTHONUNBUFFERED=1 \
@@ -85,7 +116,7 @@ RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC \
         apt-get install -y --no-install-recommends \
         tigervnc-standalone-server \
-        tzdata ca-certificates \
+        tzdata ca-certificates wget \
     && rm -rf /var/lib/apt/lists/*
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC \
@@ -114,18 +145,30 @@ RUN apt-get update \
 # is the only browser. Its library dependencies are pre-installed in
 # the apt layer above (keeping this layer small); the install below
 # pulls anything still missing.
-RUN apt-get update \
-    && DEBIAN_FRONTEND=noninteractive \
-        apt-get install -y --no-install-recommends \
-        wget gnupg ca-certificates \
-    && wget -q -O - https://dl.google.com/linux/linux_signing_key.pub \
-        | gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg \
-    && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" \
-        > /etc/apt/sources.list.d/google-chrome.list \
-    && apt-get update \
-    && DEBIAN_FRONTEND=noninteractive \
-        apt-get install -y --no-install-recommends google-chrome-stable \
-    && rm -rf /var/lib/apt/lists/*
+# google-chrome-stable arrives via the chrome-builder stage above:
+# everything except the main binary in two COPY layers (locales and
+# Widevine split out), the binary itself as four part layers.
+COPY --from=chrome-builder /chrome-extra/locales/ /opt/google/chrome/locales/
+COPY --from=chrome-builder /chrome-extra/WidevineCdm/ /opt/google/chrome/WidevineCdm/
+COPY --from=chrome-builder /chrome-root/opt/google/chrome/ /opt/google/chrome/
+COPY --from=chrome-builder /chrome-parts/chrome.part-aa /opt/google/chrome-parts/
+COPY --from=chrome-builder /chrome-parts/chrome.part-ab /opt/google/chrome-parts/
+COPY --from=chrome-builder /chrome-parts/chrome.part-ac /opt/google/chrome-parts/
+COPY --from=chrome-builder /chrome-parts/chrome.part-ad /opt/google/chrome-parts/
+COPY --from=chrome-builder /chrome-parts/chrome.sha256 /opt/google/chrome-parts/
+RUN printf '%s\n' \
+      '#!/bin/sh' \
+      'set -e' \
+      'if [ ! -x /opt/google/chrome/chrome ]; then' \
+      '  cat /opt/google/chrome-parts/chrome.part-* > /opt/google/chrome/chrome.tmp' \
+      '  echo "$(cat /opt/google/chrome-parts/chrome.sha256)  /opt/google/chrome/chrome.tmp" | sha256sum -c -' \
+      '  chmod 0755 /opt/google/chrome/chrome.tmp' \
+      '  mv /opt/google/chrome/chrome.tmp /opt/google/chrome/chrome' \
+      'fi' \
+      > /usr/local/bin/assemble-chrome \
+    && chmod 0755 /usr/local/bin/assemble-chrome \
+    && ln -sf /opt/google/chrome/chrome /usr/bin/google-chrome \
+    && ln -sf /opt/google/chrome/chrome /usr/bin/google-chrome-stable
 
 # Optional WARP egress client: usque (unofficial Cloudflare WARP
 # client speaking MASQUE; warp.py supervises it when
@@ -156,4 +199,4 @@ VOLUME ["/data"]
 EXPOSE 8000
 
 # Single process: the FastMCP server owns the one browser context.
-CMD ["python", "server.py"]
+CMD ["sh", "-c", "assemble-chrome && exec python server.py"]
