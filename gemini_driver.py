@@ -368,7 +368,7 @@ _GENERIC_WORDS_EN = frozenset({
 # involved (field report 2026-12-09: every gh api graphql
 # command approval was hard-blocked as "payment").
 PAYMENT_TEXT_MARKERS = ("購入", "支払い", "お支払い")
-PAYMENT_WORD_RE = re.compile(r"\b(pay|buy|checkout|payment|purchase)\b")
+PAYMENT_WORD_RE = re.compile(r"\b(pay|buy|payment|purchase)\b")
 PAYMENT_AMOUNT_RE = re.compile(r"[$¥]\s*\d")
 # Google-account third-party consent wording — full-page scope
 # grants are the user's decision, never the driver's.
